@@ -1,0 +1,425 @@
+---
+description: "Project structure, routers, dependency injection, service layer, and settings for FastAPI + SQLAlchemy 2.0 apps"
+globs: "**/*.py"
+alwaysApply: false
+---
+
+# Architecture & Project Structure
+
+## Project Layout
+
+Use a flat-package layout with explicit layer separation. Every domain gets its own module with models, schemas, service, and router.
+
+```
+app/
+├── main.py              # App factory, lifespan, middleware
+├── config.py            # pydantic-settings Settings class
+├── database.py          # Engine, session factory, Base
+├── dependencies.py      # Shared Depends callables
+├── exceptions.py        # App-wide exception hierarchy
+├── middleware.py         # Custom middleware
+├── domain/
+│   ├── users/
+│   │   ├── __init__.py
+│   │   ├── models.py    # SQLAlchemy models
+│   │   ├── schemas.py   # Pydantic schemas
+│   │   ├── service.py   # Business logic
+│   │   ├── router.py    # FastAPI router
+│   │   └── dependencies.py  # Domain-specific deps
+│   ├── orders/
+│   │   ├── ...
+├── alembic/
+│   ├── env.py
+│   └── versions/
+├── tests/
+│   ├── conftest.py
+│   ├── domain/
+│   │   ├── users/
+│   │   │   ├── test_router.py
+│   │   │   ├── test_service.py
+```
+
+### DON'T: Organize by technical layer
+
+```python
+# ❌ Groups unrelated things together, hard to navigate
+app/
+├── models/
+│   ├── user.py
+│   ├── order.py
+│   ├── product.py
+├── routers/
+│   ├── user.py
+│   ├── order.py
+├── schemas/
+│   ├── user.py
+│   ├── order.py
+```
+
+### DO: Organize by domain
+
+```python
+# ✅ Everything about users is in one place
+app/domain/users/
+├── models.py
+├── schemas.py
+├── service.py
+├── router.py
+```
+
+---
+
+## App Factory & Lifespan
+
+Always use the lifespan context manager. Never use the deprecated `on_event` decorators.
+
+### DO: Use lifespan for startup/shutdown
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.config import settings
+from app.database import engine
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Startup: validate connections, warm caches
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1"))
+    yield
+    # Shutdown: dispose engine, flush queues
+    await engine.dispose()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        docs_url="/docs" if settings.debug else None,
+        lifespan=lifespan,
+    )
+    _register_routers(app)
+    _register_middleware(app)
+    _register_exception_handlers(app)
+    return app
+
+
+def _register_routers(app: FastAPI) -> None:
+    from app.domain.users.router import router as users_router
+    from app.domain.orders.router import router as orders_router
+
+    app.include_router(users_router, prefix="/api/v1/users", tags=["users"])
+    app.include_router(orders_router, prefix="/api/v1/orders", tags=["orders"])
+```
+
+### DON'T: Use deprecated on_event
+
+```python
+# ❌ Deprecated in FastAPI 0.103+, removed in future versions
+@app.on_event("startup")
+async def startup():
+    ...
+
+@app.on_event("shutdown")
+async def shutdown():
+    ...
+```
+
+---
+
+## Settings Management with pydantic-settings
+
+Use `pydantic-settings` for all configuration. Never read `os.environ` directly in business code.
+
+### DO: Typed settings with validation
+
+```python
+from pydantic import Field, PostgresDsn, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # App
+    app_name: str = "MyAPI"
+    app_version: str = "0.1.0"
+    debug: bool = False
+
+    # Database
+    database_url: PostgresDsn
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+
+    # Auth
+    jwt_secret: str = Field(min_length=32)
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+
+    # External services
+    redis_url: str = "redis://localhost:6379/0"
+    sentry_dsn: str | None = None
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def enforce_async_driver(cls, v: str) -> str:
+        if "postgresql://" in v and "postgresql+asyncpg://" not in v:
+            return v.replace("postgresql://", "postgresql+asyncpg://")
+        return v
+
+
+settings = Settings()  # type: ignore[call-arg]
+```
+
+### DON'T: Read env vars directly
+
+```python
+# ❌ No validation, no typing, scattered across codebase
+import os
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./test.db")
+JWT_SECRET = os.environ["JWT_SECRET"]  # Crashes with unhelpful KeyError
+```
+
+---
+
+## Dependency Injection
+
+Use FastAPI's `Depends()` for everything: database sessions, current user, services, pagination. Dependencies are the backbone of testability.
+
+### DO: Layer dependencies cleanly
+
+```python
+# app/dependencies.py
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+from fastapi import Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import async_session_factory
+
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    async with async_session_factory() as session:
+        yield session
+
+
+DbSession = Annotated[AsyncSession, Depends(get_db)]
+```
+
+```python
+# app/domain/users/dependencies.py
+from typing import Annotated
+
+from fastapi import Depends
+
+from app.dependencies import DbSession
+from app.domain.users.service import UserService
+
+
+def get_user_service(db: DbSession) -> UserService:
+    return UserService(db)
+
+
+UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+```
+
+```python
+# app/domain/users/router.py
+from app.domain.users.dependencies import UserServiceDep
+
+router = APIRouter()
+
+@router.get("/{user_id}")
+async def get_user(user_id: int, service: UserServiceDep) -> UserResponse:
+    return await service.get_by_id(user_id)
+```
+
+### DON'T: Instantiate services directly in routes
+
+```python
+# ❌ Untestable, tightly coupled
+@router.get("/{user_id}")
+async def get_user(user_id: int, db: DbSession) -> UserResponse:
+    service = UserService(db)  # Hard to mock in tests
+    return await service.get_by_id(user_id)
+```
+
+### DO: Use Annotated types for reusable dependencies
+
+```python
+# ✅ Define once, reuse everywhere
+from typing import Annotated
+from fastapi import Depends, Query
+
+CurrentUser = Annotated[User, Depends(get_current_active_user)]
+PaginationParams = Annotated[Pagination, Depends(get_pagination)]
+```
+
+### DON'T: Repeat Depends() inline
+
+```python
+# ❌ Verbose, easy to get inconsistent
+@router.get("/")
+async def list_users(
+    user: User = Depends(get_current_active_user),  # Old style
+    pagination: Pagination = Depends(get_pagination),
+): ...
+```
+
+---
+
+## Service Layer
+
+Services contain business logic. They receive a database session, call the ORM, enforce rules, and return domain objects. Routes stay thin — they parse HTTP, call a service, return a response.
+
+### DO: Thin routes, fat services
+
+```python
+# app/domain/users/service.py
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.domain.users.models import User
+from app.domain.users.schemas import UserCreate
+from app.exceptions import NotFoundError, ConflictError
+
+
+class UserService:
+    def __init__(self, db: AsyncSession) -> None:
+        self._db = db
+
+    async def get_by_id(self, user_id: int) -> User:
+        stmt = select(User).where(User.id == user_id)
+        result = await self._db.execute(stmt)
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise NotFoundError("User", user_id)
+        return user
+
+    async def create(self, data: UserCreate) -> User:
+        existing = await self._get_by_email(data.email)
+        if existing:
+            raise ConflictError(f"Email {data.email} already registered")
+
+        user = User(**data.model_dump())
+        self._db.add(user)
+        await self._db.flush()  # Get the ID without committing
+        return user
+
+    async def _get_by_email(self, email: str) -> User | None:
+        stmt = select(User).where(User.email == email)
+        result = await self._db.execute(stmt)
+        return result.scalar_one_or_none()
+```
+
+```python
+# app/domain/users/router.py — thin
+@router.post("/", status_code=201)
+async def create_user(data: UserCreate, service: UserServiceDep) -> UserResponse:
+    user = await service.create(data)
+    return UserResponse.model_validate(user)
+```
+
+### DON'T: Put business logic in routes
+
+```python
+# ❌ Route does too much — validation, querying, error handling
+@router.post("/")
+async def create_user(data: UserCreate, db: DbSession):
+    existing = await db.execute(select(User).where(User.email == data.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(400, "Email taken")
+    user = User(**data.model_dump())
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+```
+
+---
+
+## Router Organization
+
+### DO: One router per domain, explicit prefix and tags
+
+```python
+# app/domain/users/router.py
+from fastapi import APIRouter
+
+router = APIRouter()  # No prefix here — set it in main.py
+
+@router.get("/")
+async def list_users(...) -> PaginatedResponse[UserResponse]: ...
+
+@router.get("/{user_id}")
+async def get_user(...) -> UserResponse: ...
+
+@router.post("/", status_code=201)
+async def create_user(...) -> UserResponse: ...
+```
+
+### DO: Version your API via prefix
+
+```python
+# In main.py
+app.include_router(users_router, prefix="/api/v1/users", tags=["users"])
+# When v2 is needed:
+app.include_router(users_v2_router, prefix="/api/v2/users", tags=["users-v2"])
+```
+
+---
+
+## Session/Transaction Management
+
+Commit at the boundary — in middleware or a dependency, not inside services.
+
+### DO: Commit-on-success middleware pattern
+
+```python
+# app/dependencies.py
+async def get_db() -> AsyncIterator[AsyncSession]:
+    async with async_session_factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+### DON'T: Scatter commits in service methods
+
+```python
+# ❌ Multiple commits = partial state on failure
+class UserService:
+    async def create_user_with_profile(self, data):
+        user = User(...)
+        self._db.add(user)
+        await self._db.commit()  # Committed, but profile might fail
+        profile = Profile(user_id=user.id, ...)
+        self._db.add(profile)
+        await self._db.commit()  # If this fails, user exists without profile
+```
+
+Services use `flush()` to get IDs; the dependency boundary commits once.
+
+---
+
+## Cross-References
+
+- Database engine and session setup → see `models.mdc`
+- Pydantic schemas for request/response → see `schemas.mdc`
+- Exception hierarchy used by services → see `errors.mdc`
+- Auth dependencies (CurrentUser) → see `security.mdc`
+- Async session patterns → see `async.mdc`

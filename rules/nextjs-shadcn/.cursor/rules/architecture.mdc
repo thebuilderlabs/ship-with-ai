@@ -1,0 +1,357 @@
+---
+description: "Next.js 15 App Router architecture: route structure, layouts, loading/error boundaries, server vs client components, parallel routes"
+globs: "app/**/*.{ts,tsx}, src/app/**/*.{ts,tsx}"
+alwaysApply: false
+---
+
+# Architecture — Next.js 15 App Router
+
+## Server Components Are the Default
+
+Every component in the `app/` directory is a React Server Component (RSC) unless explicitly
+marked with `"use client"`. Keep it that way. Push `"use client"` to the leaves of the tree.
+
+```tsx
+// ✅ DO — server component fetches data directly
+// app/dashboard/page.tsx
+import { db } from "@/lib/db";
+import { DashboardChart } from "@/components/dashboard-chart"; // client component
+
+export default async function DashboardPage() {
+  const revenue = await db.query.revenue.findMany();
+  return <DashboardChart data={revenue} />;
+}
+```
+
+```tsx
+// ❌ DON'T — making the whole page a client component to use one hook
+"use client";
+import { useState, useEffect } from "react";
+
+export default function DashboardPage() {
+  const [revenue, setRevenue] = useState([]);
+  useEffect(() => {
+    fetch("/api/revenue").then(r => r.json()).then(setRevenue);
+  }, []);
+  // ...
+}
+```
+
+**Rule:** If a component needs `useState`, `useEffect`, `useRef`, event handlers, or browser
+APIs — extract the interactive part into a separate `"use client"` component and keep the
+parent as a server component.
+
+---
+
+## Route Group Conventions
+
+Use route groups `(groupName)` to organize without affecting the URL. Adopt this layout:
+
+```
+app/
+├── (marketing)/          # Public pages — landing, pricing, blog
+│   ├── layout.tsx        # Marketing layout (navbar + footer)
+│   ├── page.tsx          # Home page (/)
+│   ├── pricing/page.tsx
+│   └── blog/[slug]/page.tsx
+├── (auth)/               # Auth flows — sign-in, sign-up, forgot-password
+│   ├── layout.tsx        # Centered card layout, no sidebar
+│   ├── sign-in/page.tsx
+│   └── sign-up/page.tsx
+├── (dashboard)/          # Authenticated app
+│   ├── layout.tsx        # Sidebar + header layout with auth guard
+│   ├── page.tsx          # Dashboard home
+│   ├── settings/page.tsx
+│   └── [teamId]/         # Dynamic team segment
+│       └── page.tsx
+├── api/                  # Route handlers (keep thin — prefer server actions)
+│   └── webhooks/
+│       └── stripe/route.ts
+├── layout.tsx            # Root layout — html, body, providers, fonts
+├── not-found.tsx         # Global 404
+└── error.tsx             # Global error boundary
+```
+
+**Rules:**
+- One layout per route group. Don't nest layouts more than 2 levels deep.
+- Route groups are for shared layouts and logical grouping, not access control. Use middleware for auth.
+- Keep `api/` routes only for webhooks and external integrations. Prefer server actions for mutations.
+
+---
+
+## Root Layout Requirements
+
+```tsx
+// app/layout.tsx
+import type { Metadata } from "next";
+import { Inter } from "next/font/google";
+import { ThemeProvider } from "@/components/theme-provider";
+import { Toaster } from "@/components/ui/sonner";
+import "@/app/globals.css";
+
+const inter = Inter({ subsets: ["latin"], variable: "--font-sans" });
+
+export const metadata: Metadata = {
+  title: { default: "My App", template: "%s | My App" },
+  description: "...",
+  metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL!),
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <body className={`${inter.variable} font-sans antialiased`}>
+        <ThemeProvider
+          attribute="class"
+          defaultTheme="system"
+          enableSystem
+          disableTransitionOnChange
+        >
+          {children}
+          <Toaster />
+        </ThemeProvider>
+      </body>
+    </html>
+  );
+}
+```
+
+**Rules:**
+- `suppressHydrationWarning` goes on `<html>` — required for theme provider.
+- `Toaster` lives in root layout, never inside individual pages.
+- Use `metadata.title.template` so nested pages only set their own title string.
+- Font variable set on `<body>` and referenced via Tailwind v4 `--font-sans`.
+
+---
+
+## Loading and Error Boundaries
+
+Every route segment that fetches data MUST have a `loading.tsx`. Every route group MUST have an `error.tsx`.
+
+```tsx
+// app/(dashboard)/loading.tsx
+import { Skeleton } from "@/components/ui/skeleton";
+
+export default function DashboardLoading() {
+  return (
+    <div className="flex flex-col gap-4 p-6">
+      <Skeleton className="h-8 w-48" />
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <Skeleton className="h-32" />
+        <Skeleton className="h-32" />
+        <Skeleton className="h-32" />
+      </div>
+    </div>
+  );
+}
+```
+
+```tsx
+// app/(dashboard)/error.tsx
+"use client";
+
+import { useEffect } from "react";
+import { Button } from "@/components/ui/button";
+import { AlertCircle } from "lucide-react";
+
+export default function DashboardError({
+  error,
+  reset,
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  useEffect(() => {
+    console.error(error);
+    // Sentry.captureException(error); // see errors.mdc
+  }, [error]);
+
+  return (
+    <div className="flex flex-col items-center justify-center gap-4 p-6">
+      <AlertCircle className="h-10 w-10 text-destructive" />
+      <h2 className="text-lg font-semibold">Something went wrong</h2>
+      <p className="text-sm text-muted-foreground">
+        {error.digest ? `Error ID: ${error.digest}` : error.message}
+      </p>
+      <Button onClick={reset} variant="outline">
+        Try again
+      </Button>
+    </div>
+  );
+}
+```
+
+**Rules:**
+- `error.tsx` MUST be a client component (`"use client"`).
+- `loading.tsx` uses shadcn `Skeleton` — match the shape of the actual page content.
+- Never show raw error messages to users in production. Use `error.digest` for support.
+- Add `not-found.tsx` at route group level for meaningful 404s.
+
+---
+
+## Parallel Routes and Intercepting Routes
+
+Use parallel routes when a page has independently loading sections:
+
+```
+app/(dashboard)/
+├── layout.tsx
+├── page.tsx
+├── @analytics/
+│   ├── page.tsx
+│   └── loading.tsx
+└── @activity/
+    ├── page.tsx
+    └── loading.tsx
+```
+
+```tsx
+// app/(dashboard)/layout.tsx
+export default function DashboardLayout({
+  children,
+  analytics,
+  activity,
+}: {
+  children: React.ReactNode;
+  analytics: React.ReactNode;
+  activity: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-6 p-6">
+      {children}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {analytics}
+        {activity}
+      </div>
+    </div>
+  );
+}
+```
+
+Use intercepting routes for modal patterns (e.g., photo detail overlays):
+
+```
+app/
+├── photos/
+│   └── [id]/page.tsx        # Full page (direct navigation / refresh)
+├── @modal/
+│   └── (.)photos/[id]/      # Intercepted — shows as modal
+│       └── page.tsx
+└── layout.tsx                # Renders {children} and {modal}
+```
+
+**Rules:**
+- Each parallel slot MUST have its own `loading.tsx` — they stream independently.
+- Add a `default.tsx` returning `null` in each parallel slot to handle unmatched routes.
+- Use intercepting routes for preview modals, NOT for forms or multi-step flows.
+
+---
+
+## Async Request APIs (Next.js 15 Breaking Change)
+
+In Next.js 15, `cookies()`, `headers()`, `params`, and `searchParams` are **async**.
+
+```tsx
+// ✅ DO — await async APIs
+import { cookies } from "next/headers";
+
+export default async function Page({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ q?: string }>;
+}) {
+  const { id } = await params;
+  const { q } = await searchParams;
+  const cookieStore = await cookies();
+  const theme = cookieStore.get("theme")?.value;
+  // ...
+}
+```
+
+```tsx
+// ❌ DON'T — synchronous access (Next.js 14 pattern, broken in 15)
+export default function Page({ params }: { params: { id: string } }) {
+  const cookieStore = cookies(); // Error: cookies() returns a Promise
+  // ...
+}
+```
+
+**Rules:**
+- Always `await params` and `await searchParams` in page/layout components.
+- Always `await cookies()` and `await headers()`.
+- `generateMetadata` also receives async `params` — await them there too.
+- In `middleware.ts`, `request.cookies` and `request.headers` remain synchronous (they are on the Request object, not the async API).
+
+---
+
+## Metadata Pattern
+
+```tsx
+// app/(marketing)/blog/[slug]/page.tsx
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import { db } from "@/lib/db";
+
+type Props = { params: Promise<{ slug: string }> };
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { slug } = await params;
+  const post = await db.query.posts.findFirst({
+    where: (posts, { eq }) => eq(posts.slug, slug),
+  });
+  if (!post) return {};
+  return {
+    title: post.title,
+    description: post.excerpt,
+    openGraph: { title: post.title, description: post.excerpt, type: "article" },
+  };
+}
+
+export default async function BlogPostPage({ params }: Props) {
+  const { slug } = await params;
+  const post = await db.query.posts.findFirst({
+    where: (posts, { eq }) => eq(posts.slug, slug),
+  });
+  if (!post) notFound();
+  return <article>{/* render post */}</article>;
+}
+```
+
+**Rules:**
+- Always define `generateMetadata` for pages with dynamic content.
+- `generateStaticParams` for pages that should be statically generated at build time.
+- Use `metadata.title.template` in parent layouts; only set the page-specific string in pages.
+- Set `metadataBase` in root layout — all relative OG image URLs resolve against it.
+
+---
+
+## File Colocation
+
+```
+components/
+├── ui/                  # shadcn/ui primitives — never modify directly (see components.mdc)
+│   ├── button.tsx
+│   └── card.tsx
+├── dashboard-chart.tsx  # App-specific client components
+├── theme-provider.tsx
+└── ...
+lib/
+├── db/
+│   ├── index.ts         # Drizzle client (see data.mdc)
+│   ├── schema.ts        # Drizzle schema
+│   └── migrations/
+├── actions/             # Server actions grouped by domain
+│   ├── auth.ts
+│   └── posts.ts
+├── validators/          # Zod schemas
+│   └── posts.ts
+└── utils.ts             # cn() and shared utilities
+```
+
+**Rules:**
+- Separate `lib/actions/` from `lib/validators/` — validators are shared between client and server.
+- `components/ui/` is owned by shadcn CLI. Customize via wrapper components, not by editing ui/ files.
+- Colocate test files next to source: `dashboard-chart.test.tsx` beside `dashboard-chart.tsx`.
+- One component per file. Name files in kebab-case, components in PascalCase.

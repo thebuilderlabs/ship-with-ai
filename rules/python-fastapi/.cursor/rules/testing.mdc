@@ -1,0 +1,539 @@
+---
+description: "pytest + httpx testing patterns, fixtures, factory patterns, database isolation, and mocking"
+globs: "**/test_*.py"
+alwaysApply: false
+---
+
+# Testing
+
+## Test Stack
+
+- **pytest** + **pytest-asyncio** for async test support
+- **httpx** (via `ASGITransport`) for testing FastAPI apps — not the deprecated TestClient for async
+- **factory-boy** or hand-rolled factories for test data
+- **SQLite in-memory** or **PostgreSQL with transaction rollback** for DB isolation
+
+---
+
+## pytest Configuration
+
+### DO: Configure pytest-asyncio in pyproject.toml
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"  # All async tests run without @pytest.mark.asyncio
+testpaths = ["tests"]
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning:passlib.*",
+]
+
+[tool.pytest-asyncio]
+mode = "auto"
+```
+
+---
+
+## Core Fixtures
+
+### DO: Create an isolated async database session per test
+
+```python
+# tests/conftest.py
+from collections.abc import AsyncIterator
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from app.config import settings
+from app.database import Base
+from app.dependencies import get_db
+from app.main import create_app
+
+# Use a separate test database or in-memory SQLite
+TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+
+@pytest.fixture(scope="session")
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture(scope="session")
+async def test_engine():
+    engine = create_async_engine(TEST_DATABASE_URL, echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
+
+
+@pytest.fixture
+async def db_session(test_engine) -> AsyncIterator[AsyncSession]:
+    """Each test gets a session wrapped in a transaction that rolls back."""
+    session_factory = async_sessionmaker(
+        test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            yield session
+            await session.rollback()  # Undo all changes after test
+
+
+@pytest.fixture
+async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
+    """HTTP client with DB session overridden."""
+    app = create_app()
+
+    async def override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as ac:
+        yield ac
+
+    app.dependency_overrides.clear()
+```
+
+### DON'T: Use a shared database without rollback
+
+```python
+# ❌ Tests pollute each other — order-dependent failures
+@pytest.fixture(scope="session")
+async def db_session(engine):
+    async with async_sessionmaker(engine)() as session:
+        yield session
+        # No rollback — data persists between tests!
+```
+
+---
+
+## Writing Tests
+
+### DO: Test routes through the HTTP client
+
+```python
+# tests/domain/users/test_router.py
+import pytest
+from httpx import AsyncClient
+
+
+async def test_create_user(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/users/",
+        json={
+            "email": "alice@example.com",
+            "password": "StrongP4ss!",
+            "full_name": "Alice Smith",
+        },
+    )
+    assert response.status_code == 201
+    data = response.json()
+    assert data["email"] == "alice@example.com"
+    assert data["full_name"] == "Alice Smith"
+    assert "password" not in data
+    assert "hashed_password" not in data
+    assert "id" in data
+
+
+async def test_create_user_duplicate_email(client: AsyncClient):
+    payload = {
+        "email": "bob@example.com",
+        "password": "StrongP4ss!",
+        "full_name": "Bob Jones",
+    }
+    await client.post("/api/v1/users/", json=payload)
+    response = await client.post("/api/v1/users/", json=payload)
+    assert response.status_code == 409
+
+
+async def test_create_user_invalid_email(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/users/",
+        json={
+            "email": "not-an-email",
+            "password": "StrongP4ss!",
+            "full_name": "Bad Email",
+        },
+    )
+    assert response.status_code == 422
+
+
+async def test_get_user_not_found(client: AsyncClient):
+    response = await client.get("/api/v1/users/99999")
+    assert response.status_code == 404
+```
+
+### DO: Test edge cases and error paths, not just happy paths
+
+```python
+async def test_create_user_password_too_short(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/users/",
+        json={"email": "a@b.com", "password": "short", "full_name": "Test"},
+    )
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    assert any("password" in str(e).lower() for e in errors)
+
+
+async def test_list_users_empty(client: AsyncClient):
+    response = await client.get("/api/v1/users/")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["items"] == []
+    assert data["total"] == 0
+
+
+async def test_update_user_partial(client: AsyncClient, created_user_id: int):
+    response = await client.patch(
+        f"/api/v1/users/{created_user_id}",
+        json={"full_name": "New Name"},
+    )
+    assert response.status_code == 200
+    assert response.json()["full_name"] == "New Name"
+```
+
+---
+
+## Test Factories
+
+### DO: Use factories for consistent test data
+
+```python
+# tests/factories.py
+from datetime import datetime
+
+from app.domain.users.models import User
+
+
+class UserFactory:
+    _counter = 0
+
+    @classmethod
+    def build(cls, **overrides) -> dict:
+        """Return a dict suitable for creating a User."""
+        cls._counter += 1
+        defaults = {
+            "email": f"user{cls._counter}@example.com",
+            "full_name": f"Test User {cls._counter}",
+            "hashed_password": "hashed_fake_password",
+            "is_active": True,
+        }
+        return {**defaults, **overrides}
+
+    @classmethod
+    async def create(cls, session, **overrides) -> User:
+        """Create and flush a User in the database."""
+        data = cls.build(**overrides)
+        user = User(**data)
+        session.add(user)
+        await session.flush()
+        return user
+
+
+class ProductFactory:
+    _counter = 0
+
+    @classmethod
+    def build(cls, **overrides) -> dict:
+        cls._counter += 1
+        defaults = {
+            "name": f"Product {cls._counter}",
+            "sku": f"SKU-{cls._counter:04d}",
+            "price_cents": 1999,
+            "description": "A test product",
+        }
+        return {**defaults, **overrides}
+
+    @classmethod
+    async def create(cls, session, **overrides):
+        from app.domain.products.models import Product
+        data = cls.build(**overrides)
+        product = Product(**data)
+        session.add(product)
+        await session.flush()
+        return product
+```
+
+```python
+# Usage in tests
+async def test_list_users(client: AsyncClient, db_session: AsyncSession):
+    await UserFactory.create(db_session, full_name="Alice")
+    await UserFactory.create(db_session, full_name="Bob")
+
+    response = await client.get("/api/v1/users/")
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+```
+
+### DON'T: Hardcode test data inline repeatedly
+
+```python
+# ❌ Duplicated, brittle, tedious to maintain
+async def test_something(db_session):
+    user1 = User(email="a@b.com", full_name="A", hashed_password="x", is_active=True)
+    user2 = User(email="b@b.com", full_name="B", hashed_password="x", is_active=True)
+    user3 = User(email="c@b.com", full_name="C", hashed_password="x", is_active=True)
+    db_session.add_all([user1, user2, user3])
+    await db_session.flush()
+```
+
+---
+
+## Testing Services Directly
+
+### DO: Test service logic independently from HTTP
+
+```python
+# tests/domain/users/test_service.py
+import pytest
+from app.domain.users.service import UserService
+from app.domain.users.schemas import UserCreate
+from app.exceptions import NotFoundError, ConflictError
+from tests.factories import UserFactory
+
+
+async def test_create_user(db_session):
+    service = UserService(db_session)
+    data = UserCreate(
+        email="new@example.com",
+        password="ValidP4ss!",
+        full_name="New User",
+    )
+    user = await service.create(data)
+    assert user.id is not None
+    assert user.email == "new@example.com"
+
+
+async def test_create_duplicate_email_raises(db_session):
+    await UserFactory.create(db_session, email="taken@example.com")
+    service = UserService(db_session)
+    data = UserCreate(
+        email="taken@example.com",
+        password="ValidP4ss!",
+        full_name="Duplicate",
+    )
+    with pytest.raises(ConflictError):
+        await service.create(data)
+
+
+async def test_get_by_id_not_found(db_session):
+    service = UserService(db_session)
+    with pytest.raises(NotFoundError):
+        await service.get_by_id(99999)
+```
+
+---
+
+## Mocking External Services
+
+### DO: Mock at the dependency boundary
+
+```python
+# app/domain/payments/dependencies.py
+class StripeService:
+    async def create_charge(self, amount: int, token: str) -> str:
+        # Real Stripe API call
+        ...
+
+def get_stripe_service() -> StripeService:
+    return StripeService()
+
+StripeServiceDep = Annotated[StripeService, Depends(get_stripe_service)]
+```
+
+```python
+# tests/domain/payments/test_router.py
+from unittest.mock import AsyncMock
+
+
+async def test_create_payment(client: AsyncClient):
+    mock_stripe = AsyncMock()
+    mock_stripe.create_charge.return_value = "ch_test_123"
+
+    from app.domain.payments.dependencies import get_stripe_service
+    client.app.dependency_overrides[get_stripe_service] = lambda: mock_stripe
+
+    response = await client.post(
+        "/api/v1/payments/",
+        json={"amount": 2500, "token": "tok_test"},
+    )
+    assert response.status_code == 201
+    mock_stripe.create_charge.assert_called_once_with(2500, "tok_test")
+```
+
+### DON'T: Mock internal implementation details
+
+```python
+# ❌ Mocking SQLAlchemy internals — brittle, doesn't test real behavior
+from unittest.mock import patch
+
+@patch("app.domain.users.service.select")
+@patch("app.domain.users.service.AsyncSession.execute")
+async def test_get_user(mock_execute, mock_select):
+    mock_execute.return_value.scalar_one_or_none.return_value = fake_user
+    ...  # Testing mocks, not code
+```
+
+---
+
+## Auth in Tests
+
+### DO: Create fixtures for authenticated requests
+
+```python
+# tests/conftest.py
+from app.domain.auth.dependencies import get_current_user
+
+
+@pytest.fixture
+async def authenticated_user(db_session) -> User:
+    return await UserFactory.create(db_session, email="auth@test.com")
+
+
+@pytest.fixture
+async def auth_client(
+    client: AsyncClient,
+    authenticated_user: User,
+) -> AsyncIterator[AsyncClient]:
+    """Client that bypasses auth with a known user."""
+
+    async def override_current_user():
+        return authenticated_user
+
+    client.app.dependency_overrides[get_current_user] = override_current_user
+    yield client
+```
+
+```python
+# In tests
+async def test_create_post_authenticated(auth_client: AsyncClient):
+    response = await auth_client.post(
+        "/api/v1/posts/",
+        json={"title": "My Post", "body": "Content here"},
+    )
+    assert response.status_code == 201
+
+
+async def test_create_post_unauthenticated(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/posts/",
+        json={"title": "My Post", "body": "Content here"},
+    )
+    assert response.status_code == 401
+```
+
+---
+
+## Database Isolation Strategies
+
+### Strategy 1: Transaction rollback (fast, recommended for unit tests)
+
+```python
+@pytest.fixture
+async def db_session(test_engine) -> AsyncIterator[AsyncSession]:
+    async with async_sessionmaker(test_engine)() as session:
+        async with session.begin():
+            yield session
+            await session.rollback()
+```
+
+### Strategy 2: Truncate tables (for integration tests that need committed data)
+
+```python
+@pytest.fixture(autouse=True)
+async def clean_tables(test_engine):
+    yield
+    async with test_engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            await conn.execute(table.delete())
+```
+
+### Strategy 3: Fresh database per test (slow, for critical isolation)
+
+```python
+@pytest.fixture
+async def fresh_db():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    await engine.dispose()
+```
+
+---
+
+## Parametrized Tests
+
+### DO: Use pytest.mark.parametrize for variations
+
+```python
+@pytest.mark.parametrize(
+    "email,expected_status",
+    [
+        ("valid@example.com", 201),
+        ("not-an-email", 422),
+        ("", 422),
+        ("a" * 500 + "@example.com", 422),
+    ],
+)
+async def test_create_user_email_validation(
+    client: AsyncClient, email: str, expected_status: int
+):
+    response = await client.post(
+        "/api/v1/users/",
+        json={"email": email, "password": "ValidP4ss!", "full_name": "Test"},
+    )
+    assert response.status_code == expected_status
+
+
+@pytest.mark.parametrize(
+    "page,page_size,expected_count",
+    [
+        (1, 10, 10),
+        (2, 10, 5),   # 15 total items
+        (1, 100, 15),
+        (3, 10, 0),
+    ],
+)
+async def test_pagination(client, db_session, page, page_size, expected_count):
+    for _ in range(15):
+        await UserFactory.create(db_session)
+
+    response = await client.get(
+        f"/api/v1/users/?page={page}&page_size={page_size}"
+    )
+    assert len(response.json()["items"]) == expected_count
+```
+
+---
+
+## Test Organization Rules
+
+1. **One test file per router/service file** — `test_router.py` tests the HTTP layer, `test_service.py` tests business logic
+2. **Test names describe the scenario** — `test_create_user_duplicate_email_returns_409`
+3. **No test interdependencies** — each test must pass in isolation and in any order
+4. **Arrange-Act-Assert** — setup, do the thing, check the result. Keep each section visible.
+5. **Test behavior, not implementation** — if you refactor internals, tests should still pass
+
+---
+
+## Cross-References
+
+- Route patterns being tested → see `endpoints.mdc`
+- Schema validation being verified → see `schemas.mdc`
+- Error responses in tests → see `errors.mdc`
+- Auth fixtures → see `security.mdc`

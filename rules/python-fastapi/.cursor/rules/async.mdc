@@ -1,0 +1,464 @@
+---
+description: "Async/await patterns, database session management, background tasks, and connection pooling"
+globs: "**/*.py"
+alwaysApply: false
+---
+
+# Async Patterns
+
+## Core Principle
+
+FastAPI runs on an async event loop. Every I/O operation — database, HTTP calls, file reads — must be awaited or offloaded. Blocking the event loop freezes all concurrent requests.
+
+---
+
+## Async Database Sessions
+
+### DO: Use asyncpg + async sessionmaker
+
+```python
+# app/database.py
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from app.config import settings
+
+engine = create_async_engine(
+    str(settings.database_url),  # postgresql+asyncpg://...
+    pool_size=settings.db_pool_size,
+    max_overflow=settings.db_max_overflow,
+    pool_pre_ping=True,          # Detect stale connections
+    pool_recycle=3600,           # Recycle connections every hour
+    echo=settings.debug,
+)
+
+async_session_factory = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,      # Prevent lazy loads after commit
+)
+```
+
+### DO: Yield sessions from a dependency with commit/rollback
+
+```python
+# app/dependencies.py
+from collections.abc import AsyncIterator
+
+async def get_db() -> AsyncIterator[AsyncSession]:
+    async with async_session_factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+### DON'T: Use synchronous database drivers
+
+```python
+# ❌ psycopg2 is synchronous — blocks the event loop
+engine = create_engine("postgresql://user:pass@localhost/db")
+
+# ❌ sqlite without aiosqlite blocks
+engine = create_async_engine("sqlite:///./test.db")
+# ✅ Use aiosqlite for async SQLite
+engine = create_async_engine("sqlite+aiosqlite:///./test.db")
+```
+
+---
+
+## expire_on_commit=False
+
+This is critical. Without it, accessing any attribute after `session.commit()` triggers a lazy load — which raises `MissingGreenlet` in async code.
+
+### DO: Set expire_on_commit=False on the session factory
+
+```python
+# Already shown above — this is why:
+async_session_factory = async_sessionmaker(
+    engine,
+    expire_on_commit=False,  # ← Critical for async
+)
+```
+
+### What happens without it:
+
+```python
+# ❌ This WILL crash after commit
+user = User(email="a@b.com", full_name="Test")
+session.add(user)
+await session.commit()
+print(user.email)  # MissingGreenlet error! SA tries to lazy-load
+```
+
+---
+
+## Async Route Functions
+
+### DO: Use async def for routes that do I/O
+
+```python
+# ✅ Async — runs on the event loop, non-blocking
+@router.get("/{user_id}")
+async def get_user(user_id: int, service: UserServiceDep) -> UserResponse:
+    user = await service.get_by_id(user_id)
+    return UserResponse.model_validate(user)
+```
+
+### DO: Use plain def for CPU-only routes
+
+```python
+# ✅ Sync — FastAPI runs this in a thread pool automatically
+@router.get("/compute")
+def compute_hash(data: str) -> dict[str, str]:
+    import hashlib
+    result = hashlib.sha256(data.encode()).hexdigest()
+    return {"hash": result}
+```
+
+FastAPI automatically runs `def` route functions in a thread pool. Use `async def` only when you actually `await` something. An `async def` that does blocking I/O is worse than a plain `def`.
+
+### DON'T: Mix blocking calls in async functions
+
+```python
+# ❌ Blocks the entire event loop for ALL concurrent requests
+@router.get("/data")
+async def get_data():
+    import requests  # Synchronous HTTP library
+    response = requests.get("https://api.example.com/data")  # BLOCKS
+    return response.json()
+
+# ❌ Blocking file I/O in async function
+@router.get("/config")
+async def get_config():
+    with open("config.json") as f:  # BLOCKS
+        return json.load(f)
+```
+
+### DO: Use async libraries or run_in_executor
+
+```python
+# ✅ Use httpx for async HTTP
+import httpx
+
+@router.get("/data")
+async def get_data():
+    async with httpx.AsyncClient() as client:
+        response = await client.get("https://api.example.com/data")
+        return response.json()
+
+# ✅ Use aiofiles for async file I/O
+import aiofiles
+
+@router.get("/config")
+async def get_config():
+    async with aiofiles.open("config.json") as f:
+        content = await f.read()
+        return json.loads(content)
+
+# ✅ Offload blocking code to thread pool
+import asyncio
+from functools import partial
+
+async def run_blocking_task(data: bytes) -> bytes:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, partial(process_image, data))
+```
+
+---
+
+## Concurrent Async Operations
+
+### DO: Use asyncio.gather for independent I/O
+
+```python
+import asyncio
+
+
+class DashboardService:
+    async def get_dashboard(self, user_id: int) -> DashboardData:
+        # These three queries are independent — run them concurrently
+        user, orders, notifications = await asyncio.gather(
+            self._get_user(user_id),
+            self._get_recent_orders(user_id),
+            self._get_unread_notifications(user_id),
+        )
+        return DashboardData(
+            user=user,
+            recent_orders=orders,
+            unread_notifications=notifications,
+        )
+```
+
+### DO: Use TaskGroup for structured concurrency (Python 3.11+)
+
+```python
+async def fetch_all_prices(product_ids: list[int]) -> list[Price]:
+    results: list[Price] = []
+
+    async with asyncio.TaskGroup() as tg:
+        for pid in product_ids:
+            tg.create_task(fetch_price(pid))
+
+    # All tasks completed or all cancelled on first failure
+    return [task.result() for task in tg._tasks]  # noqa
+```
+
+### DON'T: Await sequentially when operations are independent
+
+```python
+# ❌ Total time = sum of all operations
+user = await get_user(user_id)
+orders = await get_orders(user_id)
+notifications = await get_notifications(user_id)
+# If each takes 100ms, this is 300ms instead of ~100ms
+```
+
+---
+
+## Background Tasks
+
+### DO: Use FastAPI's BackgroundTasks for lightweight work
+
+```python
+from fastapi import BackgroundTasks
+
+
+async def send_notification(user_id: int, message: str) -> None:
+    # Runs after response is sent to client
+    async with async_session_factory() as session:
+        # Background tasks need their OWN session — the request session is closed
+        user = await session.get(User, user_id)
+        if user:
+            await push_service.send(user.device_token, message)
+
+
+@router.post("/orders/{order_id}/confirm")
+async def confirm_order(
+    order_id: int,
+    service: OrderServiceDep,
+    background_tasks: BackgroundTasks,
+) -> OrderResponse:
+    order = await service.confirm(order_id)
+    background_tasks.add_task(send_notification, order.user_id, "Order confirmed!")
+    return OrderResponse.model_validate(order)
+```
+
+### DON'T: Reuse the request's database session in background tasks
+
+```python
+# ❌ Session is closed after the request dependency yields
+async def bad_background_task(db: AsyncSession, user_id: int):
+    user = await db.get(User, user_id)  # Session already closed!
+```
+
+### DO: Use a task queue for heavy/unreliable work
+
+For anything that takes >1s, may fail, or needs retries — use Celery, arq, or Dramatiq, not BackgroundTasks.
+
+```python
+# With arq (async-native task queue)
+from arq import create_pool
+from arq.connections import RedisSettings
+
+
+async def process_video(ctx: dict, video_id: int) -> None:
+    """Worker function — runs in a separate process."""
+    async with async_session_factory() as session:
+        video = await session.get(Video, video_id)
+        await transcode(video)
+        video.status = "ready"
+        await session.commit()
+
+
+@router.post("/videos/{video_id}/transcode", status_code=202)
+async def start_transcode(video_id: int) -> dict:
+    redis = await create_pool(RedisSettings())
+    await redis.enqueue_job("process_video", video_id)
+    return {"status": "processing", "video_id": video_id}
+```
+
+---
+
+## Connection Pool Tuning
+
+### pool_size and max_overflow
+
+```python
+engine = create_async_engine(
+    url,
+    pool_size=10,        # Persistent connections kept open
+    max_overflow=20,     # Extra connections allowed under load (temporary)
+    pool_timeout=30,     # Seconds to wait for a connection before error
+    pool_pre_ping=True,  # Check connection is alive before using
+    pool_recycle=1800,   # Recycle after 30 min (avoids stale connections)
+)
+```
+
+**Rules of thumb:**
+- `pool_size` = expected concurrent database-active requests
+- `max_overflow` = burst headroom (2x pool_size is reasonable)
+- Total = pool_size + max_overflow must not exceed PostgreSQL `max_connections`
+- For serverless/lambda: use `NullPool` (no persistent connections)
+
+### DON'T: Use default pool settings in production
+
+```python
+# ❌ Default pool_size=5 is almost always too low for production
+engine = create_async_engine(url)  # 5 connections for entire app
+```
+
+---
+
+## Async Context Managers
+
+### DO: Use async with for resource lifecycle
+
+```python
+# HTTP clients
+async with httpx.AsyncClient(timeout=10.0) as client:
+    response = await client.get(url)
+
+# Database sessions
+async with async_session_factory() as session:
+    result = await session.execute(stmt)
+
+# File handles
+async with aiofiles.open(path, "rb") as f:
+    data = await f.read()
+```
+
+### DO: Create a shared httpx client in lifespan
+
+```python
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+
+import httpx
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Create shared HTTP client — reuses connections
+    app.state.http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+    )
+    yield
+    await app.state.http_client.aclose()
+```
+
+### DON'T: Create new httpx.AsyncClient per request
+
+```python
+# ❌ Creates and tears down TCP connection every request
+@router.get("/proxy")
+async def proxy():
+    async with httpx.AsyncClient() as client:  # New connection each time
+        return (await client.get("https://api.example.com")).json()
+```
+
+---
+
+## Timeouts
+
+### DO: Set explicit timeouts on all external calls
+
+```python
+import asyncio
+
+
+async def fetch_with_timeout(url: str) -> dict:
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await asyncio.wait_for(
+                client.get(url),
+                timeout=5.0,
+            )
+            response.raise_for_status()
+            return response.json()
+        except asyncio.TimeoutError:
+            raise ExternalServiceError(f"Timeout fetching {url}")
+        except httpx.HTTPStatusError as e:
+            raise ExternalServiceError(f"HTTP {e.response.status_code} from {url}")
+```
+
+### DON'T: Make external calls without timeouts
+
+```python
+# ❌ If external API hangs, your server hangs
+response = await client.get("https://slow-api.example.com/data")
+```
+
+---
+
+## Async Generators for Streaming
+
+### DO: Use async generators for streaming responses
+
+```python
+from fastapi.responses import StreamingResponse
+
+
+async def generate_csv(rows: AsyncIterator[dict]) -> AsyncIterator[str]:
+    yield "id,name,email\n"
+    async for row in rows:
+        yield f'{row["id"]},{row["name"]},{row["email"]}\n'
+
+
+@router.get("/export")
+async def export_users(service: UserServiceDep) -> StreamingResponse:
+    rows = service.stream_all_users()
+    return StreamingResponse(
+        content=generate_csv(rows),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="users.csv"'},
+    )
+```
+
+---
+
+## Common Async Pitfalls
+
+### DON'T: Use time.sleep in async code
+
+```python
+# ❌ Blocks the event loop
+import time
+time.sleep(1)
+
+# ✅ Non-blocking
+import asyncio
+await asyncio.sleep(1)
+```
+
+### DON'T: Create unbounded concurrent tasks
+
+```python
+# ❌ 10,000 concurrent database queries — will exhaust pool
+tasks = [fetch_user(uid) for uid in user_ids]  # 10,000 tasks
+results = await asyncio.gather(*tasks)
+
+# ✅ Use a semaphore to limit concurrency
+sem = asyncio.Semaphore(50)
+
+async def limited_fetch(uid: int) -> User:
+    async with sem:
+        return await fetch_user(uid)
+
+tasks = [limited_fetch(uid) for uid in user_ids]
+results = await asyncio.gather(*tasks)
+```
+
+---
+
+## Cross-References
+
+- Database engine and session factory setup → see `models.mdc`
+- Dependency that yields sessions → see `architecture.mdc`
+- BackgroundTasks usage in routes → see `endpoints.mdc`
+- Testing async code → see `testing.mdc`

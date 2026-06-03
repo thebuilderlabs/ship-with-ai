@@ -1,0 +1,558 @@
+---
+description: "OAuth2/JWT auth, dependency-based permissions, CORS, rate limiting, and input sanitization"
+globs: "**/*.py"
+alwaysApply: false
+---
+
+# Security
+
+## Authentication with OAuth2 + JWT
+
+Use FastAPI's built-in OAuth2 scheme with JWT tokens. Auth is implemented as dependencies — never check tokens manually in route bodies.
+
+### DO: Implement JWT auth as a dependency chain
+
+```python
+# app/domain/auth/schemas.py
+from pydantic import BaseModel, EmailStr
+
+
+class TokenPayload(BaseModel):
+    sub: int          # User ID
+    exp: float        # Expiration timestamp
+    iat: float        # Issued at
+    scopes: list[str] = []
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+```
+
+```python
+# app/domain/auth/service.py
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from passlib.context import CryptContext
+
+from app.config import settings
+from app.domain.auth.schemas import TokenPayload
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+
+def create_access_token(user_id: int, scopes: list[str] | None = None) -> str:
+    now = datetime.now(timezone.utc)
+    payload = TokenPayload(
+        sub=user_id,
+        exp=(now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp(),
+        iat=now.timestamp(),
+        scopes=scopes or [],
+    )
+    return jwt.encode(
+        payload.model_dump(),
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+
+
+def create_refresh_token(user_id: int) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        "exp": (now + timedelta(days=30)).timestamp(),
+        "iat": now.timestamp(),
+        "type": "refresh",
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def decode_token(token: str) -> TokenPayload:
+    try:
+        data = jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+        )
+        return TokenPayload(**data)
+    except jwt.ExpiredSignatureError:
+        raise InvalidTokenError("Token has expired")
+    except jwt.InvalidTokenError:
+        raise InvalidTokenError("Invalid token")
+```
+
+```python
+# app/domain/auth/dependencies.py
+from typing import Annotated
+
+from fastapi import Depends
+from fastapi.security import OAuth2PasswordBearer
+
+from app.dependencies import DbSession
+from app.domain.auth.service import decode_token
+from app.domain.users.models import User
+from app.exceptions import PermissionDeniedError
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+
+async def get_current_user(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    db: DbSession,
+) -> User:
+    payload = decode_token(token)
+    user = await db.get(User, payload.sub)
+    if user is None:
+        raise PermissionDeniedError("User not found")
+    if not user.is_active:
+        raise PermissionDeniedError("Account is deactivated")
+    return user
+
+
+async def get_current_active_user(
+    user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    if not user.is_active:
+        raise PermissionDeniedError("Account is deactivated")
+    return user
+
+
+# Reusable type alias
+CurrentUser = Annotated[User, Depends(get_current_active_user)]
+```
+
+### DON'T: Check auth inline in routes
+
+```python
+# ❌ Duplicated, error-prone, untestable
+@router.get("/me")
+async def get_me(request: Request, db: DbSession):
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        raise HTTPException(401, "Missing token")
+    token = auth_header.split(" ")[1]
+    try:
+        payload = jwt.decode(token, SECRET, algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+    user = await db.get(User, payload["sub"])
+    ...
+```
+
+---
+
+## Login Endpoint
+
+### DO: Return tokens from a dedicated login route
+
+```python
+# app/domain/auth/router.py
+from fastapi import APIRouter
+from fastapi.security import OAuth2PasswordRequestForm
+
+from app.domain.auth.service import (
+    create_access_token,
+    create_refresh_token,
+    verify_password,
+)
+
+router = APIRouter()
+
+
+@router.post("/login")
+async def login(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    db: DbSession,
+) -> TokenResponse:
+    user = await _authenticate(db, form_data.username, form_data.password)
+    return TokenResponse(
+        access_token=create_access_token(user.id),
+        refresh_token=create_refresh_token(user.id),
+    )
+
+
+async def _authenticate(db: AsyncSession, email: str, password: str) -> User:
+    from sqlalchemy import select
+    from app.domain.users.models import User
+
+    stmt = select(User).where(User.email == email)
+    user = (await db.execute(stmt)).scalar_one_or_none()
+
+    # Always verify (even with no user) to prevent timing attacks
+    if user is None:
+        verify_password(password, "$2b$12$dummy_hash_to_prevent_timing")
+        raise PermissionDeniedError("Invalid credentials")
+
+    if not verify_password(password, user.hashed_password):
+        raise PermissionDeniedError("Invalid credentials")
+
+    if not user.is_active:
+        raise PermissionDeniedError("Account is deactivated")
+
+    return user
+```
+
+### Key: Prevent timing attacks
+
+Always run `verify_password` even when the user doesn't exist. Otherwise, an attacker can tell valid emails apart by response time.
+
+---
+
+## Role/Permission-Based Access
+
+### DO: Implement permissions as composable dependencies
+
+```python
+# app/domain/auth/dependencies.py
+from functools import wraps
+
+
+class RequireRole:
+    """Dependency that checks user has a required role."""
+
+    def __init__(self, *roles: str) -> None:
+        self.roles = roles
+
+    def __call__(self, user: CurrentUser) -> User:
+        if user.role not in self.roles:
+            raise PermissionDeniedError(
+                f"Requires role: {', '.join(self.roles)}"
+            )
+        return user
+
+
+class RequireScope:
+    """Dependency that checks the JWT token has required scopes."""
+
+    def __init__(self, *scopes: str) -> None:
+        self.scopes = set(scopes)
+
+    async def __call__(
+        self,
+        token: Annotated[str, Depends(oauth2_scheme)],
+        db: DbSession,
+    ) -> User:
+        payload = decode_token(token)
+        if not self.scopes.issubset(set(payload.scopes)):
+            missing = self.scopes - set(payload.scopes)
+            raise PermissionDeniedError(f"Missing scopes: {missing}")
+        user = await db.get(User, payload.sub)
+        if user is None:
+            raise PermissionDeniedError("User not found")
+        return user
+
+
+# Type aliases for common roles
+AdminUser = Annotated[User, Depends(RequireRole("admin"))]
+StaffUser = Annotated[User, Depends(RequireRole("admin", "staff"))]
+```
+
+```python
+# Usage in routes
+@router.delete("/{user_id}", status_code=204)
+async def delete_user(
+    user_id: int,
+    admin: AdminUser,  # Only admins can delete users
+    service: UserServiceDep,
+) -> None:
+    await service.delete(user_id)
+
+
+@router.get("/admin/dashboard")
+async def admin_dashboard(
+    staff: StaffUser,  # Admin or staff
+    service: DashboardServiceDep,
+) -> DashboardResponse:
+    return await service.get_stats()
+```
+
+---
+
+## Resource Ownership
+
+### DO: Check ownership in the service layer
+
+```python
+class PostService:
+    async def update(
+        self, post_id: int, data: dict, user_id: int
+    ) -> Post:
+        post = await self.get_by_id(post_id)
+        if post.author_id != user_id:
+            raise PermissionDeniedError("You can only edit your own posts")
+        for key, value in data.items():
+            setattr(post, key, value)
+        await self._db.flush()
+        return post
+```
+
+### DON'T: Trust user input for ownership
+
+```python
+# ❌ User could send any author_id
+@router.patch("/{post_id}")
+async def update_post(post_id: int, data: PostUpdate):
+    # data.author_id could be forged — never trust it
+    ...
+```
+
+---
+
+## CORS Configuration
+
+### DO: Configure CORS explicitly
+
+```python
+from fastapi.middleware.cors import CORSMiddleware
+
+def _register_middleware(app: FastAPI) -> None:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,  # ["https://myapp.com"]
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type", "X-Correlation-ID"],
+        expose_headers=["X-Correlation-ID"],
+        max_age=600,  # Cache preflight for 10 minutes
+    )
+```
+
+### DON'T: Allow all origins in production
+
+```python
+# ❌ Wide open — any site can make authenticated requests
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,  # This combination is especially dangerous
+)
+```
+
+### DO: Use settings for environment-specific origins
+
+```python
+# In Settings
+cors_origins: list[str] = Field(default=["http://localhost:3000"])
+
+# .env.production
+CORS_ORIGINS=["https://myapp.com","https://www.myapp.com"]
+```
+
+---
+
+## Rate Limiting
+
+### DO: Implement rate limiting as middleware or dependency
+
+```python
+# Simple in-memory rate limiter (use Redis in production)
+import time
+from collections import defaultdict
+
+from app.exceptions import RateLimitError
+
+
+class RateLimiter:
+    def __init__(self, max_requests: int, window_seconds: int) -> None:
+        self.max_requests = max_requests
+        self.window = window_seconds
+        self._requests: dict[str, list[float]] = defaultdict(list)
+
+    def __call__(self, request: Request) -> None:
+        key = request.client.host if request.client else "unknown"
+        now = time.time()
+        # Clean old entries
+        self._requests[key] = [
+            t for t in self._requests[key] if t > now - self.window
+        ]
+        if len(self._requests[key]) >= self.max_requests:
+            raise RateLimitError(retry_after=self.window)
+        self._requests[key].append(now)
+
+
+# Apply to specific routes
+login_limiter = RateLimiter(max_requests=5, window_seconds=60)
+
+@router.post("/login", dependencies=[Depends(login_limiter)])
+async def login(...): ...
+```
+
+For production, use `slowapi` or Redis-backed rate limiting with sliding windows.
+
+---
+
+## Input Sanitization
+
+### DO: Constrain all string inputs
+
+```python
+from pydantic import Field, field_validator
+
+
+class CommentCreate(AppSchema):
+    body: str = Field(min_length=1, max_length=10_000)
+
+    @field_validator("body")
+    @classmethod
+    def strip_null_bytes(cls, v: str) -> str:
+        return v.replace("\x00", "")
+```
+
+### DO: Use parameterized queries ALWAYS
+
+SQLAlchemy's ORM and `select()` use parameterized queries by default. Never build raw SQL with string formatting.
+
+```python
+# ✅ Parameterized — safe
+stmt = select(User).where(User.email == email)
+
+# ✅ text() with bound parameters — safe
+from sqlalchemy import text
+stmt = text("SELECT * FROM users WHERE email = :email")
+result = await session.execute(stmt, {"email": email})
+
+# ❌ NEVER do this — SQL injection
+stmt = text(f"SELECT * FROM users WHERE email = '{email}'")
+```
+
+### DO: Validate file uploads
+
+```python
+ALLOWED_TYPES = {"image/jpeg", "image/png", "application/pdf"}
+MAX_SIZE = 10 * 1024 * 1024  # 10 MB
+
+async def validate_upload(file: UploadFile) -> bytes:
+    if file.content_type not in ALLOWED_TYPES:
+        raise ValidationError(f"File type {file.content_type} not allowed")
+
+    contents = await file.read()
+    if len(contents) > MAX_SIZE:
+        raise ValidationError(f"File too large (max {MAX_SIZE // 1024 // 1024}MB)")
+
+    # Verify magic bytes match claimed content type
+    if file.content_type == "image/jpeg" and not contents[:2] == b'\xff\xd8':
+        raise ValidationError("File is not a valid JPEG")
+
+    return contents
+```
+
+---
+
+## Security Headers
+
+### DO: Add security headers via middleware
+
+```python
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "1; mode=block"
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = (
+            "camera=(), microphone=(), geolocation=()"
+        )
+        return response
+```
+
+---
+
+## Secrets Management
+
+### DO: Keep secrets in environment variables, never in code
+
+```python
+# ✅ From pydantic-settings (see architecture.mdc)
+class Settings(BaseSettings):
+    jwt_secret: str = Field(min_length=32)
+    database_url: PostgresDsn
+```
+
+### DON'T: Commit secrets
+
+```python
+# ❌ NEVER
+JWT_SECRET = "my-super-secret-key-1234567890"
+DATABASE_URL = "postgresql://admin:password123@prod-db:5432/app"
+```
+
+### DO: .gitignore your env files
+
+```gitignore
+# .gitignore
+.env
+.env.*
+!.env.example
+```
+
+### DO: Provide an .env.example
+
+```bash
+# .env.example — copy to .env and fill in values
+DATABASE_URL=postgresql+asyncpg://user:pass@localhost:5432/dbname
+JWT_SECRET=change-me-to-at-least-32-characters-long
+CORS_ORIGINS=["http://localhost:3000"]
+```
+
+---
+
+## Password Storage
+
+### DO: Use bcrypt via passlib
+
+```python
+from passlib.context import CryptContext
+
+pwd_context = CryptContext(
+    schemes=["bcrypt"],
+    deprecated="auto",
+    bcrypt__rounds=12,  # Adjust for your hardware
+)
+
+hashed = pwd_context.hash("user_password")
+is_valid = pwd_context.verify("user_password", hashed)
+```
+
+### DON'T: Use weak hashing
+
+```python
+# ❌ MD5/SHA are not password hashing functions
+import hashlib
+hashed = hashlib.sha256(password.encode()).hexdigest()
+
+# ❌ Unsalted hashing
+import bcrypt
+hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt())  # Use passlib wrapper
+```
+
+---
+
+## Cross-References
+
+- Auth dependencies used in routes → see `endpoints.mdc`
+- Permission errors and exception hierarchy → see `errors.mdc`
+- Settings management for secrets → see `architecture.mdc`
+- Testing auth flows → see `testing.mdc`

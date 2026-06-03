@@ -1,0 +1,408 @@
+---
+description: "Testing with Vitest + Testing Library: what to test, component tests, server action tests, integration patterns"
+globs: "**/*.test.{ts,tsx}, **/*.spec.{ts,tsx}, vitest.config.{ts,mts}"
+alwaysApply: false
+---
+
+# Testing — Vitest + React Testing Library
+
+## Setup
+
+```ts
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+import react from "@vitejs/plugin-react";
+import tsconfigPaths from "vite-tsconfig-paths";
+
+export default defineConfig({
+  plugins: [react(), tsconfigPaths()],
+  test: {
+    environment: "jsdom",
+    globals: true,
+    setupFiles: ["./vitest.setup.ts"],
+    include: ["**/*.test.{ts,tsx}"],
+    coverage: {
+      provider: "v8",
+      include: ["lib/**", "components/**", "app/**"],
+      exclude: ["**/*.test.*", "components/ui/**"], // exclude shadcn primitives
+    },
+  },
+});
+```
+
+```ts
+// vitest.setup.ts
+import "@testing-library/jest-dom/vitest";
+
+// Mock next/navigation
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({
+    push: vi.fn(),
+    replace: vi.fn(),
+    back: vi.fn(),
+    refresh: vi.fn(),
+  }),
+  useSearchParams: () => new URLSearchParams(),
+  usePathname: () => "/",
+  redirect: vi.fn(),
+}));
+
+// Mock next/headers (for server action tests)
+vi.mock("next/headers", () => ({
+  cookies: vi.fn(() => ({
+    get: vi.fn(),
+    set: vi.fn(),
+    delete: vi.fn(),
+  })),
+  headers: vi.fn(() => new Headers()),
+}));
+```
+
+**Rules:**
+- Use `jsdom` environment for component tests. Use `node` environment for pure server logic (override per-file with `// @vitest-environment node`).
+- Mock Next.js modules globally in `vitest.setup.ts` — they don't exist outside the framework.
+- Don't test shadcn `components/ui/` directly — they are third-party code. Test YOUR wrappers.
+- Enable `globals: true` so `describe`, `it`, `expect`, `vi` are available without imports.
+
+---
+
+## What to Test (and What Not To)
+
+**DO test:**
+- Server actions (validation, auth guards, database mutations, error paths)
+- Custom hooks
+- Complex component logic (forms, conditional rendering, user interactions)
+- Utility functions (`cn()`, formatters, parsers)
+- Data access functions (query composition, filters)
+
+**DON'T test:**
+- shadcn/ui primitives (they have their own tests)
+- Static pages with no logic (a `<h1>About</h1>` page doesn't need a test)
+- Implementation details (internal state, private functions)
+- CSS/styling (use visual regression tools, not unit tests)
+
+**Rule:** Test behavior, not implementation. Ask "what does the user see/experience?" not "what function gets called?"
+
+---
+
+## Component Tests
+
+```tsx
+// components/create-post-form.test.tsx
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { CreatePostForm } from "./create-post-form";
+
+// Mock the server action
+vi.mock("@/lib/actions/posts", () => ({
+  createPost: vi.fn(),
+}));
+
+import { createPost } from "@/lib/actions/posts";
+
+describe("CreatePostForm", () => {
+  it("renders form fields", () => {
+    render(<CreatePostForm />);
+
+    expect(screen.getByLabelText(/title/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/content/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /create post/i })).toBeInTheDocument();
+  });
+
+  it("displays validation errors from server action", async () => {
+    // Simulate the server action returning errors
+    vi.mocked(createPost).mockResolvedValueOnce({
+      errors: { title: ["Title is required"] },
+      message: "",
+    });
+
+    render(<CreatePostForm />);
+
+    const submitButton = screen.getByRole("button", { name: /create post/i });
+    await userEvent.click(submitButton);
+
+    // Note: useActionState tests require React 19 act() handling
+    // The error message should appear after the action resolves
+  });
+});
+```
+
+**Query priority (follow Testing Library best practices):**
+
+```tsx
+// ✅ BEST — accessible queries (what the user sees/hears)
+screen.getByRole("button", { name: /save/i });
+screen.getByLabelText(/email/i);
+screen.getByPlaceholderText(/search/i);
+screen.getByText(/welcome/i);
+
+// ✅ OK — semantic queries
+screen.getByAltText(/profile/i);
+screen.getByTitle(/close/i);
+
+// ⚠️ LAST RESORT — test IDs (when no accessible query works)
+screen.getByTestId("complex-chart");
+```
+
+```tsx
+// ❌ DON'T — query by class or element structure
+document.querySelector(".btn-primary");
+container.querySelector("div > span:first-child");
+```
+
+**Rules:**
+- Always prefer `getByRole` — it tests accessibility and content simultaneously.
+- Use `userEvent` over `fireEvent` — it simulates real user behavior (typing, clicking).
+- Use `screen.*` rather than destructuring from `render()` — it's clearer and auto-scoped.
+- `findBy*` for async content (returns a promise), `queryBy*` for asserting absence.
+
+---
+
+## Server Action Tests
+
+Test server actions as pure functions — mock the database and auth:
+
+```ts
+// lib/actions/posts.test.ts
+// @vitest-environment node
+import { createPost, deletePost, type ActionState } from "./posts";
+import { db } from "@/lib/db";
+import { getCurrentUser } from "@/lib/auth";
+import { redirect } from "next/navigation";
+
+vi.mock("@/lib/db", () => ({
+  db: {
+    insert: vi.fn(() => ({
+      values: vi.fn(() => ({
+        returning: vi.fn(() => [{ id: "post-1", slug: "test-post" }]),
+      })),
+    })),
+    delete: vi.fn(() => ({
+      where: vi.fn(() => ({
+        returning: vi.fn(() => [{ id: "post-1" }]),
+      })),
+    })),
+  },
+}));
+
+vi.mock("@/lib/auth", () => ({
+  getCurrentUser: vi.fn(),
+}));
+
+vi.mock("next/cache", () => ({
+  revalidatePath: vi.fn(),
+  revalidateTag: vi.fn(),
+}));
+
+describe("createPost", () => {
+  const initialState: ActionState = { errors: {}, message: "" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("redirects unauthenticated users", async () => {
+    vi.mocked(getCurrentUser).mockResolvedValue(null);
+
+    const formData = new FormData();
+    formData.set("title", "Test");
+    formData.set("content", "Content");
+
+    await createPost(initialState, formData);
+
+    expect(redirect).toHaveBeenCalledWith("/sign-in");
+  });
+
+  it("returns validation errors for empty title", async () => {
+    vi.mocked(getCurrentUser).mockResolvedValue({ id: "user-1", role: "member" } as any);
+
+    const formData = new FormData();
+    formData.set("title", "");
+    formData.set("content", "Some content");
+
+    const result = await createPost(initialState, formData);
+
+    expect(result.errors.title).toBeDefined();
+    expect(result.errors.title![0]).toMatch(/required/i);
+  });
+
+  it("creates post for authenticated user with valid data", async () => {
+    vi.mocked(getCurrentUser).mockResolvedValue({ id: "user-1", role: "member" } as any);
+
+    const formData = new FormData();
+    formData.set("title", "My Test Post");
+    formData.set("content", "Great content");
+
+    await createPost(initialState, formData);
+
+    expect(db.insert).toHaveBeenCalled();
+  });
+});
+```
+
+**Rules:**
+- Use `// @vitest-environment node` at the top of server action test files.
+- Mock `db`, `getCurrentUser`, `revalidatePath`, `redirect` — don't hit real databases.
+- Test all paths: unauthenticated, invalid input, successful mutation, database errors.
+- Create `FormData` objects to simulate real form submissions.
+- `redirect()` throws in Next.js — Vitest mocks don't throw by default, which is fine for testing call assertions.
+
+---
+
+## Hook Tests
+
+```tsx
+// hooks/use-debounce.test.ts
+import { renderHook, act } from "@testing-library/react";
+import { useDebounce } from "./use-debounce";
+
+describe("useDebounce", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("returns initial value immediately", () => {
+    const { result } = renderHook(() => useDebounce("hello", 500));
+    expect(result.current).toBe("hello");
+  });
+
+  it("debounces value updates", () => {
+    const { result, rerender } = renderHook(
+      ({ value, delay }) => useDebounce(value, delay),
+      { initialProps: { value: "hello", delay: 500 } }
+    );
+
+    rerender({ value: "world", delay: 500 });
+    expect(result.current).toBe("hello"); // Not yet updated
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+
+    expect(result.current).toBe("world"); // Now updated
+  });
+});
+```
+
+**Rules:**
+- Use `renderHook` from `@testing-library/react`.
+- Use `vi.useFakeTimers()` for debounce/throttle tests — clean up in `afterEach`.
+- Wrap timer advances in `act()`.
+
+---
+
+## Integration Test Patterns
+
+For testing complete user flows (page → form → action → redirect):
+
+```tsx
+// app/(dashboard)/posts/new/page.integration.test.tsx
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import CreatePostPage from "./page";
+
+// Heavier mocking for integration tests
+vi.mock("@/lib/db", () => ({
+  db: {
+    query: {
+      posts: {
+        findMany: vi.fn(() => []),
+      },
+    },
+    insert: vi.fn(() => ({
+      values: vi.fn(() => ({
+        returning: vi.fn(() => [{ id: "1", slug: "new-post" }]),
+      })),
+    })),
+  },
+}));
+
+describe("Create Post Page (integration)", () => {
+  it("allows creating a new post", async () => {
+    const user = userEvent.setup();
+
+    // Note: Server components need special handling in tests.
+    // For true integration tests, consider Playwright (see below).
+    render(await CreatePostPage());
+
+    await user.type(screen.getByLabelText(/title/i), "My New Post");
+    await user.type(screen.getByLabelText(/content/i), "Post content here");
+    await user.click(screen.getByRole("button", { name: /create/i }));
+
+    // Assert based on expected behavior
+  });
+});
+```
+
+**Rule:** For full end-to-end testing of server components + server actions + database, use Playwright, not Vitest. Vitest integration tests are best for client-side flows with mocked backends.
+
+---
+
+## Playwright for E2E (Recommended)
+
+```ts
+// e2e/create-post.spec.ts
+import { test, expect } from "@playwright/test";
+
+test.describe("Post creation", () => {
+  test.beforeEach(async ({ page }) => {
+    // Seed test data and authenticate
+    await page.goto("/sign-in");
+    await page.getByLabel(/email/i).fill("test@example.com");
+    await page.getByLabel(/password/i).fill("password");
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await page.waitForURL("/dashboard");
+  });
+
+  test("creates a post and redirects to it", async ({ page }) => {
+    await page.goto("/posts/new");
+
+    await page.getByLabel(/title/i).fill("E2E Test Post");
+    await page.getByLabel(/content/i).fill("Content from E2E test");
+    await page.getByRole("button", { name: /create/i }).click();
+
+    await expect(page).toHaveURL(/\/posts\/e2e-test-post/);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("E2E Test Post");
+  });
+});
+```
+
+**Rules:**
+- Use Playwright for E2E tests that need real server rendering, real database, real auth.
+- Keep E2E tests in a separate `e2e/` directory, not mixed with unit tests.
+- Use a test database (separate from dev). Seed and tear down per test suite.
+- Run E2E tests in CI against a built app (`next build && next start`), not dev mode.
+
+---
+
+## Test Organization
+
+```
+components/
+├── create-post-form.tsx
+├── create-post-form.test.tsx     # Component test beside source
+lib/
+├── actions/
+│   ├── posts.ts
+│   └── posts.test.ts             # Action test beside source
+├── validators/
+│   ├── posts.ts
+│   └── posts.test.ts             # Validator test beside source
+hooks/
+├── use-debounce.ts
+└── use-debounce.test.ts
+e2e/                              # Playwright E2E tests (separate)
+├── create-post.spec.ts
+└── auth.spec.ts
+```
+
+**Rules:**
+- Colocate test files next to the code they test — `foo.tsx` → `foo.test.tsx`.
+- Name test files `.test.ts(x)` — Vitest picks them up automatically.
+- Playwright files use `.spec.ts` — keeps them distinct from Vitest tests.
+- Aim for one test file per module. Don't dump all tests in a `__tests__/` directory.
+- Use `describe` blocks for logical grouping, not deep nesting. Two levels max: `describe` → `it`.

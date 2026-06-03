@@ -1,0 +1,439 @@
+---
+description: "Performance: bundle optimization, images, fonts, streaming, partial prerendering, ISR, dynamic imports"
+globs: "next.config.{ts,mjs}, app/**/*.{ts,tsx}"
+alwaysApply: false
+---
+
+# Performance — Bundle, Images, Fonts, Streaming, ISR
+
+## Server Components Are Your Primary Performance Tool
+
+The #1 performance win in Next.js 15 is keeping components on the server. Every component
+that stays as a server component means:
+- Zero JavaScript shipped to the client for that component
+- Direct database/API access without client-side fetch waterfalls
+- Automatic streaming of HTML
+
+```tsx
+// ✅ DO — server component with zero client JS
+// app/(dashboard)/page.tsx
+import { db } from "@/lib/db";
+import { StatCard } from "@/components/stat-card";
+import { RevenueChart } from "@/components/revenue-chart"; // "use client" — only this ships JS
+
+export default async function DashboardPage() {
+  const stats = await db.query.dashboardStats.findFirst();
+
+  return (
+    <div className="grid gap-6">
+      {/* These render on the server — no JS bundle cost */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+        <StatCard title="Revenue" value={`$${stats.revenue}`} />
+        <StatCard title="Users" value={stats.userCount.toString()} />
+        <StatCard title="Orders" value={stats.orderCount.toString()} />
+        <StatCard title="Conversion" value={`${stats.conversion}%`} />
+      </div>
+      {/* Only this interactive chart ships JavaScript */}
+      <RevenueChart data={stats.revenueByMonth} />
+    </div>
+  );
+}
+```
+
+**Rule:** Audit your component tree. If a `"use client"` component doesn't use hooks, events, or browser APIs, remove the directive. Every unnecessary `"use client"` increases bundle size.
+
+---
+
+## Dynamic Imports for Heavy Client Components
+
+```tsx
+// ✅ DO — lazy load heavy interactive components
+import dynamic from "next/dynamic";
+import { Skeleton } from "@/components/ui/skeleton";
+
+const MarkdownEditor = dynamic(
+  () => import("@/components/markdown-editor"),
+  {
+    loading: () => <Skeleton className="h-64 w-full" />,
+    ssr: false, // Editor uses browser APIs — don't render on server
+  }
+);
+
+export default function EditPostPage() {
+  return (
+    <div className="space-y-6">
+      <h1 className="text-2xl font-bold">Edit Post</h1>
+      <MarkdownEditor />
+    </div>
+  );
+}
+```
+
+**When to use `dynamic()`:**
+- Rich text editors, code editors (Monaco, CodeMirror)
+- Chart libraries (Recharts, Chart.js) — if not needed on first paint
+- Maps (Mapbox, Google Maps)
+- Any component >50KB that isn't above the fold
+
+**When NOT to use `dynamic()`:**
+- Small components — the overhead of code splitting exceeds the benefit
+- Components needed for LCP (Largest Contentful Paint) — lazy loading delays them
+
+---
+
+## Image Optimization
+
+Always use `next/image`. Never use raw `<img>` tags.
+
+```tsx
+// ✅ DO
+import Image from "next/image";
+
+export function Avatar({ src, name }: { src: string; name: string }) {
+  return (
+    <Image
+      src={src}
+      alt={`${name}'s avatar`}
+      width={40}
+      height={40}
+      className="rounded-full"
+    />
+  );
+}
+
+// For hero images / above-the-fold images:
+<Image
+  src="/hero.webp"
+  alt="Product screenshot"
+  width={1200}
+  height={630}
+  priority                    // Preloads this image — use for LCP
+  className="rounded-lg"
+/>
+
+// For fill mode (unknown dimensions):
+<div className="relative aspect-video">
+  <Image
+    src={post.coverImage}
+    alt={post.title}
+    fill
+    sizes="(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw"
+    className="rounded-lg object-cover"
+  />
+</div>
+```
+
+```tsx
+// ❌ DON'T
+<img src="/hero.png" alt="Product screenshot" />  // No optimization
+<Image src={url} alt="..." fill />                 // Missing sizes prop with fill
+<Image src={url} alt="" width={1200} height={630} />  // Empty alt
+```
+
+**Rules:**
+- `priority` on the hero/LCP image (usually one per page, above the fold). Never on below-fold images.
+- Always provide `sizes` when using `fill` — without it, Next.js generates all breakpoint sizes.
+- Use `webp` or `avif` source images where possible. Next.js can convert, but smaller sources = faster builds.
+- Configure `remotePatterns` in `next.config.ts` for external image domains:
+
+```ts
+// next.config.ts
+const nextConfig: NextConfig = {
+  images: {
+    remotePatterns: [
+      { protocol: "https", hostname: "avatars.githubusercontent.com" },
+      { protocol: "https", hostname: "images.unsplash.com" },
+    ],
+  },
+};
+```
+
+- Set `width` and `height` to the image's intrinsic dimensions — they prevent layout shift (CLS).
+- Use `object-cover` or `object-contain` with `fill` mode for responsive images in containers.
+
+---
+
+## Font Loading
+
+Use `next/font` for zero-CLS font loading. Fonts are self-hosted automatically.
+
+```tsx
+// app/layout.tsx
+import { Inter, JetBrains_Mono } from "next/font/google";
+
+const inter = Inter({
+  subsets: ["latin"],
+  variable: "--font-sans",
+  display: "swap",          // Show fallback immediately, swap when loaded
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-mono",
+  display: "swap",
+});
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <body className={`${inter.variable} ${jetbrainsMono.variable} font-sans antialiased`}>
+        {children}
+      </body>
+    </html>
+  );
+}
+```
+
+Reference in Tailwind v4 CSS:
+
+```css
+@theme {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+}
+```
+
+**Rules:**
+- Use `next/font/google` — never load fonts via `<link>` tags or `@import` in CSS.
+- Set `display: "swap"` for body text, `display: "optional"` for decorative fonts.
+- Only load the `subsets` you need. `["latin"]` covers English; add `["latin-ext"]` for accented characters.
+- Define fonts ONCE in root layout. Pass CSS variables down; don't re-instantiate in child components.
+- Maximum 2 font families. Each additional font costs ~20-50KB.
+
+---
+
+## Streaming and Suspense
+
+Next.js streams HTML progressively. Use `<Suspense>` to define streaming boundaries:
+
+```tsx
+// ✅ DO — stream independent sections
+import { Suspense } from "react";
+import { Skeleton } from "@/components/ui/skeleton";
+
+export default function DashboardPage() {
+  return (
+    <div className="space-y-6">
+      {/* This renders immediately — it's just markup */}
+      <h1 className="text-2xl font-bold">Dashboard</h1>
+
+      {/* These stream in as they resolve */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <Suspense fallback={<Skeleton className="h-64" />}>
+          <RevenueChart />
+        </Suspense>
+        <Suspense fallback={<Skeleton className="h-64" />}>
+          <ActivityFeed />
+        </Suspense>
+      </div>
+    </div>
+  );
+}
+
+// Each component fetches its own data:
+async function RevenueChart() {
+  const data = await getRevenueData(); // Takes 2s
+  return <Chart data={data} />;
+}
+
+async function ActivityFeed() {
+  const activity = await getRecentActivity(); // Takes 1s
+  return <Feed items={activity} />;
+}
+```
+
+```tsx
+// ❌ DON'T — fetch everything at the page level (serial, blocking)
+export default async function DashboardPage() {
+  const revenue = await getRevenueData();      // 2s
+  const activity = await getRecentActivity();   // 1s (waits for revenue)
+  // Total: 3s before anything renders
+  return (
+    <>
+      <Chart data={revenue} />
+      <Feed items={activity} />
+    </>
+  );
+}
+```
+
+**Rules:**
+- Wrap each independently loading section in its own `<Suspense>` boundary.
+- Use `Skeleton` components as fallbacks — they match the final layout and prevent CLS.
+- Don't wrap the entire page in one `<Suspense>` — that defeats the purpose of streaming.
+- For parallel data fetching without streaming (e.g., both needed before render): use `Promise.all()`.
+
+---
+
+## Partial Prerendering (PPR) — Experimental
+
+PPR combines static and dynamic content in one response. The static shell is served instantly from CDN; dynamic parts stream in.
+
+```ts
+// next.config.ts
+const nextConfig: NextConfig = {
+  experimental: {
+    ppr: "incremental", // Enable per-page
+  },
+};
+```
+
+```tsx
+// app/(dashboard)/page.tsx
+import { Suspense } from "react";
+
+export const experimental_ppr = true; // Opt this page into PPR
+
+export default function DashboardPage() {
+  return (
+    <div>
+      {/* Static — served from CDN cache instantly */}
+      <h1>Dashboard</h1>
+      <nav>{/* Static navigation */}</nav>
+
+      {/* Dynamic — streams in after the static shell */}
+      <Suspense fallback={<Skeleton className="h-32" />}>
+        <UserGreeting /> {/* Reads cookies/auth — forces dynamic */}
+      </Suspense>
+
+      <Suspense fallback={<Skeleton className="h-64" />}>
+        <RecentOrders /> {/* Database query — forces dynamic */}
+      </Suspense>
+    </div>
+  );
+}
+```
+
+**Rules:**
+- PPR is experimental in Next.js 15. Use `"incremental"` mode and opt in per page.
+- The Suspense boundary is the split between static and dynamic. Everything outside Suspense is static.
+- Don't call `cookies()`, `headers()`, or use `searchParams` outside Suspense boundaries — it forces the whole page dynamic.
+- PPR is the future of Next.js rendering. Design your components with the static/dynamic split in mind.
+
+---
+
+## ISR (Incremental Static Regeneration)
+
+For pages that can be stale for a period:
+
+```tsx
+// app/(marketing)/blog/[slug]/page.tsx
+
+// Revalidate this page every 60 seconds
+export const revalidate = 60;
+
+// Pre-generate the most popular posts at build time
+export async function generateStaticParams() {
+  const posts = await db.query.posts.findMany({
+    where: (posts, { eq }) => eq(posts.published, true),
+    orderBy: (posts, { desc }) => [desc(posts.viewCount)],
+    limit: 50,
+    columns: { slug: true },
+  });
+  return posts.map((post) => ({ slug: post.slug }));
+}
+
+export default async function BlogPostPage({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const post = await db.query.posts.findFirst({
+    where: (posts, { eq }) => eq(posts.slug, slug),
+  });
+  if (!post) notFound();
+  return <article>{/* ... */}</article>;
+}
+```
+
+**On-demand revalidation** (trigger after CMS publish, webhook, etc.):
+
+```ts
+// app/api/revalidate/route.ts
+import { revalidatePath, revalidateTag } from "next/cache";
+import { NextRequest } from "next/server";
+
+export async function POST(request: NextRequest) {
+  const secret = request.headers.get("x-revalidate-secret");
+  if (secret !== process.env.REVALIDATE_SECRET) {
+    return Response.json({ error: "Invalid secret" }, { status: 401 });
+  }
+
+  const { path, tag } = await request.json();
+  if (tag) revalidateTag(tag);
+  if (path) revalidatePath(path);
+  return Response.json({ revalidated: true });
+}
+```
+
+**Rules:**
+- Use `revalidate = 60` (time-based) for content that changes periodically.
+- Use `revalidateTag()` / `revalidatePath()` for on-demand revalidation after mutations.
+- `generateStaticParams` pre-builds pages at deploy time — use it for high-traffic pages.
+- Pages not listed in `generateStaticParams` are generated on first request and cached.
+- Set `dynamicParams = false` to return 404 for slugs not in `generateStaticParams`.
+
+---
+
+## Bundle Analysis
+
+```bash
+# Install the bundle analyzer
+npm install -D @next/bundle-analyzer
+
+# Analyze the bundle
+ANALYZE=true npm run build
+```
+
+```ts
+// next.config.ts
+import withBundleAnalyzer from "@next/bundle-analyzer";
+
+const nextConfig: NextConfig = {
+  // ...
+};
+
+export default process.env.ANALYZE === "true"
+  ? withBundleAnalyzer({ enabled: true })(nextConfig)
+  : nextConfig;
+```
+
+**Common bundle bloat offenders and fixes:**
+
+| Problem | Fix |
+|---------|-----|
+| `moment.js` (300KB) | Use `date-fns` or `dayjs` |
+| `lodash` (70KB full) | Import specific: `import groupBy from "lodash/groupBy"` |
+| Icon libraries (entire set) | Use `lucide-react` (tree-shakes) — never import all of `react-icons` |
+| `zod` in client bundle | Keep Zod schemas in `lib/validators/` — import only in server actions and form components that need them |
+| Heavy markdown renderers | Dynamic import with `ssr: false` |
+
+**Rules:**
+- Run bundle analysis before every major release. Target <200KB first-load JS.
+- Check the "First Load JS" column in `next build` output — keep shared chunks small.
+- Use `"use client"` boundaries strategically to prevent pulling server-only code into client bundles.
+- `next/dynamic` with `ssr: false` for components that use browser-only APIs.
+
+---
+
+## Caching Headers for Static Assets
+
+```ts
+// next.config.ts
+const nextConfig: NextConfig = {
+  headers: async () => [
+    {
+      source: "/fonts/(.*)",
+      headers: [
+        {
+          key: "Cache-Control",
+          value: "public, max-age=31536000, immutable",
+        },
+      ],
+    },
+  ],
+};
+```
+
+**Rules:**
+- `_next/static/` assets are automatically cached with immutable hashes by Next.js — don't configure these.
+- Custom static assets in `public/` need explicit cache headers if they're fingerprinted.
+- API routes and server actions should NOT be cached via headers — use `unstable_cache` or `revalidate` instead.
+- For CDN caching (Vercel, Cloudflare): ISR pages get `s-maxage` automatically based on your `revalidate` value.

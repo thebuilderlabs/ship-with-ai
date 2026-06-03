@@ -1,0 +1,490 @@
+---
+description: "StyleSheet patterns, Nativewind/Tailwind, responsive design, theme system, animations with Reanimated"
+globs: **/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Styling — React Native Styles, Theming & Animation
+
+You are styling an Expo SDK 52+ app with React Native 0.76+. Use `StyleSheet.create` as the default. Use NativeWind v4 only if the project has it configured. Use Reanimated 3 for animations.
+
+## StyleSheet Fundamentals
+
+### DO: Use `StyleSheet.create` with typed, descriptive keys
+
+```tsx
+import { StyleSheet, View, Text } from 'react-native';
+
+function Card({ title, subtitle }: CardProps) {
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>{title}</Text>
+      <Text style={styles.subtitle}>{subtitle}</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 12,
+    padding: 16,
+    gap: 8,
+    // Use gap instead of margins between children
+  },
+  title: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#1A1A2E',
+    fontFamily: 'Inter-SemiBold',
+  },
+  subtitle: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: '#6B7280',
+    fontFamily: 'Inter-Regular',
+  },
+});
+```
+
+### DON'T: Use inline style objects — they create new objects every render
+
+```tsx
+// ❌ New object created on every render — causes unnecessary re-renders
+<View style={{ padding: 16, backgroundColor: '#fff', borderRadius: 12 }}>
+  <Text style={{ fontSize: 18, fontWeight: '600' }}>{title}</Text>
+</View>
+```
+
+### DO: Compose styles with arrays
+
+```tsx
+function Badge({ type, label }: { type: 'success' | 'error' | 'warning'; label: string }) {
+  return (
+    <View style={[styles.badge, styles[`badge_${type}`]]}>
+      <Text style={[styles.badgeText, styles[`badgeText_${type}`]]}>{label}</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  badge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+  },
+  badge_success: { backgroundColor: '#D1FAE5' },
+  badge_error: { backgroundColor: '#FEE2E2' },
+  badge_warning: { backgroundColor: '#FEF3C7' },
+  badgeText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  badgeText_success: { color: '#065F46' },
+  badgeText_error: { color: '#991B1B' },
+  badgeText_warning: { color: '#92400E' },
+});
+```
+
+## Design Tokens & Theme System
+
+Define a centralized theme. Never scatter raw color/size values across components.
+
+### DO: Create a typed theme object
+
+```tsx
+// src/lib/theme/tokens.ts
+export const tokens = {
+  colors: {
+    primary: '#0066FF',
+    primaryDark: '#0052CC',
+    background: '#FFFFFF',
+    backgroundSecondary: '#F9FAFB',
+    text: '#1A1A2E',
+    textSecondary: '#6B7280',
+    textInverse: '#FFFFFF',
+    border: '#E5E7EB',
+    error: '#EF4444',
+    success: '#10B981',
+    warning: '#F59E0B',
+  },
+  spacing: {
+    xs: 4,
+    sm: 8,
+    md: 16,
+    lg: 24,
+    xl: 32,
+    xxl: 48,
+  },
+  radii: {
+    sm: 4,
+    md: 8,
+    lg: 12,
+    xl: 16,
+    full: 9999,
+  },
+  typography: {
+    h1: { fontSize: 32, lineHeight: 40, fontWeight: '700' as const, fontFamily: 'Inter-Bold' },
+    h2: { fontSize: 24, lineHeight: 32, fontWeight: '600' as const, fontFamily: 'Inter-SemiBold' },
+    h3: { fontSize: 20, lineHeight: 28, fontWeight: '600' as const, fontFamily: 'Inter-SemiBold' },
+    body: { fontSize: 16, lineHeight: 24, fontWeight: '400' as const, fontFamily: 'Inter-Regular' },
+    bodySmall: { fontSize: 14, lineHeight: 20, fontWeight: '400' as const, fontFamily: 'Inter-Regular' },
+    caption: { fontSize: 12, lineHeight: 16, fontWeight: '400' as const, fontFamily: 'Inter-Regular' },
+  },
+} as const;
+
+export type Theme = typeof tokens;
+```
+
+### DO: Build a light/dark theme provider
+
+```tsx
+// src/lib/theme/ThemeProvider.tsx
+import { createContext, useContext, useMemo } from 'react';
+import { useColorScheme } from 'react-native';
+import { tokens } from './tokens';
+
+const darkOverrides = {
+  colors: {
+    ...tokens.colors,
+    background: '#0F172A',
+    backgroundSecondary: '#1E293B',
+    text: '#F8FAFC',
+    textSecondary: '#94A3B8',
+    border: '#334155',
+  },
+} as const;
+
+type ThemeContextValue = Theme & { isDark: boolean };
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+export function ThemeProvider({ children }: { children: React.ReactNode }) {
+  const colorScheme = useColorScheme();
+  const isDark = colorScheme === 'dark';
+
+  const theme = useMemo<ThemeContextValue>(
+    () => ({
+      ...tokens,
+      colors: isDark ? darkOverrides.colors : tokens.colors,
+      isDark,
+    }),
+    [isDark],
+  );
+
+  return <ThemeContext.Provider value={theme}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme(): ThemeContextValue {
+  const ctx = useContext(ThemeContext);
+  if (!ctx) throw new Error('useTheme must be used within ThemeProvider');
+  return ctx;
+}
+```
+
+### DO: Consume theme in components
+
+```tsx
+import { useTheme } from '@/lib/theme';
+
+function SectionHeader({ title }: { title: string }) {
+  const { colors, typography, spacing } = useTheme();
+
+  return (
+    <View style={{ paddingHorizontal: spacing.md, paddingVertical: spacing.sm }}>
+      <Text style={[typography.h3, { color: colors.text }]}>{title}</Text>
+    </View>
+  );
+}
+```
+
+### DON'T: Hardcode colors or sizes
+
+```tsx
+// ❌ Raw values scattered across files
+<View style={{ backgroundColor: '#0066FF', padding: 16, borderRadius: 12 }}>
+  <Text style={{ color: '#FFFFFF', fontSize: 16 }}>Hello</Text>
+</View>
+```
+
+## NativeWind (if configured)
+
+If the project uses NativeWind v4, use `className` prop with Tailwind utilities.
+
+### DO: Use NativeWind for rapid styling
+
+```tsx
+import { View, Text, Pressable } from 'react-native';
+
+function NativeWindCard({ title, subtitle, onPress }: CardProps) {
+  return (
+    <Pressable
+      onPress={onPress}
+      className="bg-white dark:bg-slate-800 rounded-xl p-4 shadow-sm active:opacity-70"
+    >
+      <Text className="text-lg font-semibold text-gray-900 dark:text-white">
+        {title}
+      </Text>
+      <Text className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+        {subtitle}
+      </Text>
+    </Pressable>
+  );
+}
+```
+
+### DON'T: Mix NativeWind `className` and `style` prop unless necessary
+
+```tsx
+// ❌ Confusing — pick one approach per component
+<View className="p-4 bg-white" style={{ marginTop: 20 }}>
+```
+
+## Responsive Design
+
+React Native has no CSS media queries. Use `Dimensions`, `useWindowDimensions`, or percentage-based layouts.
+
+### DO: Use `useWindowDimensions` for responsive layouts
+
+```tsx
+import { useWindowDimensions, View } from 'react-native';
+
+function ResponsiveGrid({ items }: { items: Item[] }) {
+  const { width } = useWindowDimensions();
+  const numColumns = width > 768 ? 3 : width > 480 ? 2 : 1;
+  const itemWidth = (width - 16 * (numColumns + 1)) / numColumns;
+
+  return (
+    <FlashList
+      data={items}
+      numColumns={numColumns}
+      estimatedItemSize={itemWidth + 100}
+      renderItem={({ item }) => (
+        <View style={{ width: itemWidth, margin: 8 }}>
+          <ItemCard item={item} />
+        </View>
+      )}
+    />
+  );
+}
+```
+
+### DO: Use `flex` for proportional layouts
+
+```tsx
+const styles = StyleSheet.create({
+  row: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  mainColumn: {
+    flex: 2, // Takes 2/3 of space
+  },
+  sideColumn: {
+    flex: 1, // Takes 1/3 of space
+  },
+});
+```
+
+## Animations with Reanimated
+
+Use `react-native-reanimated` v3 for all animations. It runs on the UI thread via JSI.
+
+### DO: Use shared values and `useAnimatedStyle`
+
+```tsx
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSpring,
+  withTiming,
+  Easing,
+  interpolate,
+} from 'react-native-reanimated';
+
+function AnimatedCard({ isExpanded }: { isExpanded: boolean }) {
+  const progress = useSharedValue(0);
+
+  useEffect(() => {
+    progress.value = withSpring(isExpanded ? 1 : 0, {
+      damping: 15,
+      stiffness: 150,
+    });
+  }, [isExpanded]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    height: interpolate(progress.value, [0, 1], [80, 240]),
+    opacity: interpolate(progress.value, [0, 0.5, 1], [0.8, 0.9, 1]),
+    borderRadius: interpolate(progress.value, [0, 1], [8, 16]),
+  }));
+
+  return (
+    <Animated.View style={[styles.card, animatedStyle]}>
+      <Text>Expandable content</Text>
+    </Animated.View>
+  );
+}
+```
+
+### DO: Use `entering` and `exiting` layout animations
+
+```tsx
+import Animated, { FadeInDown, FadeOutUp, LinearTransition } from 'react-native-reanimated';
+
+function NotificationBanner({ message, visible }: { message: string; visible: boolean }) {
+  if (!visible) return null;
+
+  return (
+    <Animated.View
+      entering={FadeInDown.duration(300).springify()}
+      exiting={FadeOutUp.duration(200)}
+      layout={LinearTransition}
+      style={styles.banner}
+    >
+      <Text style={styles.bannerText}>{message}</Text>
+    </Animated.View>
+  );
+}
+```
+
+### DO: Use `withSequence` and `withRepeat` for complex animations
+
+```tsx
+import { withSequence, withRepeat, withTiming } from 'react-native-reanimated';
+
+function ShakeButton({ onError }: { onError: boolean }) {
+  const translateX = useSharedValue(0);
+
+  useEffect(() => {
+    if (onError) {
+      translateX.value = withSequence(
+        withTiming(-10, { duration: 50 }),
+        withRepeat(withTiming(10, { duration: 100 }), 3, true),
+        withTiming(0, { duration: 50 }),
+      );
+    }
+  }, [onError]);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  return (
+    <Animated.View style={animatedStyle}>
+      <Button title="Submit" />
+    </Animated.View>
+  );
+}
+```
+
+### DON'T: Use the `Animated` API from React Native core
+
+```tsx
+// ❌ Runs on the JS thread — janky animations, especially during JS-heavy work
+import { Animated } from 'react-native';
+
+const fadeAnim = useRef(new Animated.Value(0)).current;
+Animated.timing(fadeAnim, { toValue: 1, duration: 300, useNativeDriver: true }).start();
+```
+
+### DON'T: Trigger Reanimated values from `useAnimatedStyle`
+
+```tsx
+// ❌ Never set shared values inside useAnimatedStyle — it's a derived read
+const animatedStyle = useAnimatedStyle(() => {
+  opacity.value = withTiming(1); // ❌ Side effect!
+  return { opacity: opacity.value };
+});
+```
+
+## Skeleton Loading Screens
+
+### DO: Build shimmer skeletons for loading states
+
+```tsx
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withRepeat,
+  withTiming,
+  interpolate,
+} from 'react-native-reanimated';
+import { useEffect } from 'react';
+
+function SkeletonBox({ width, height }: { width: number | string; height: number }) {
+  const shimmer = useSharedValue(0);
+
+  useEffect(() => {
+    shimmer.value = withRepeat(withTiming(1, { duration: 1200 }), -1, false);
+  }, []);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(shimmer.value, [0, 0.5, 1], [0.3, 0.7, 0.3]),
+  }));
+
+  return (
+    <Animated.View
+      style={[
+        {
+          width,
+          height,
+          backgroundColor: '#E5E7EB',
+          borderRadius: 8,
+        },
+        animatedStyle,
+      ]}
+    />
+  );
+}
+
+function ProfileSkeleton() {
+  return (
+    <View style={styles.container}>
+      <SkeletonBox width={80} height={80} />
+      <View style={{ gap: 8, flex: 1 }}>
+        <SkeletonBox width="60%" height={20} />
+        <SkeletonBox width="40%" height={16} />
+      </View>
+    </View>
+  );
+}
+```
+
+## Flexbox Gap
+
+React Native 0.71+ supports `gap`, `rowGap`, and `columnGap`. Use them instead of margin hacks.
+
+### DO: Use `gap` for consistent spacing
+
+```tsx
+const styles = StyleSheet.create({
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  stack: {
+    gap: 16,
+  },
+});
+```
+
+### DON'T: Use margin on children for inter-element spacing
+
+```tsx
+// ❌ Fragile — breaks if order changes or items are conditional
+const styles = StyleSheet.create({
+  item: {
+    marginBottom: 16,
+  },
+  lastItem: {
+    marginBottom: 0, // Special case for last item
+  },
+});
+```
+
+## Cross-References
+
+- See `components.mdc` for UI component architecture
+- See `performance.mdc` for animation performance tips
+- See `errors.mdc` for error-state styling patterns

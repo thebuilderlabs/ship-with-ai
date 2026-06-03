@@ -1,0 +1,430 @@
+---
+description: "shadcn/ui component patterns: composition, prop design, forwardRef, compound components, accessibility, and customization"
+globs: "components/**/*.{ts,tsx}, src/components/**/*.{ts,tsx}"
+alwaysApply: false
+---
+
+# Components — shadcn/ui Patterns
+
+## shadcn/ui Is a Copy-Paste System, Not a Package
+
+shadcn/ui components live in YOUR codebase at `components/ui/`. They are not imported from
+`node_modules`. Understand what this means:
+
+- **Never edit files in `components/ui/` directly.** The CLI can overwrite them on update.
+- **Wrap and extend** when you need custom behavior.
+- **Use the CLI** to add components: `npx shadcn@latest add button`.
+
+```tsx
+// ✅ DO — wrap a shadcn component to add project-specific behavior
+// components/submit-button.tsx
+"use client";
+
+import { Button, type ButtonProps } from "@/components/ui/button";
+import { Loader2 } from "lucide-react";
+import { useFormStatus } from "react-dom";
+
+export function SubmitButton({ children, ...props }: ButtonProps) {
+  const { pending } = useFormStatus();
+  return (
+    <Button type="submit" disabled={pending} {...props}>
+      {pending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+      {children}
+    </Button>
+  );
+}
+```
+
+```tsx
+// ❌ DON'T — editing components/ui/button.tsx to add loading state
+// This will be overwritten when you run `npx shadcn@latest add button` again
+```
+
+---
+
+## Component Composition Over Configuration
+
+Build features by composing small shadcn primitives, not by adding props to a mega-component.
+
+```tsx
+// ✅ DO — compose Card + Badge + Button for a feature card
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+
+interface PlanCardProps {
+  name: string;
+  price: number;
+  features: string[];
+  isPopular?: boolean;
+}
+
+export function PlanCard({ name, price, features, isPopular }: PlanCardProps) {
+  return (
+    <Card className={isPopular ? "border-primary" : undefined}>
+      <CardHeader>
+        <div className="flex items-center justify-between">
+          <CardTitle>{name}</CardTitle>
+          {isPopular ? <Badge>Popular</Badge> : null}
+        </div>
+        <CardDescription>${price}/month</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ul className="space-y-2 text-sm">
+          {features.map((f) => (
+            <li key={f}>✓ {f}</li>
+          ))}
+        </ul>
+      </CardContent>
+      <CardFooter>
+        <Button className="w-full">{isPopular ? "Get started" : "Choose plan"}</Button>
+      </CardFooter>
+    </Card>
+  );
+}
+```
+
+```tsx
+// ❌ DON'T — a single component trying to do everything via props
+<MegaCard
+  title="Pro"
+  price={29}
+  features={features}
+  isPopular
+  showBadge
+  badgeText="Popular"
+  buttonText="Get started"
+  buttonVariant="default"
+  headerExtra={...}
+/>
+```
+
+**Rule:** If a component has more than 6–8 props, it probably needs to be broken into composed pieces.
+
+---
+
+## forwardRef and Slot Pattern (React 19)
+
+React 19 supports `ref` as a regular prop — no `forwardRef` wrapper needed for new components.
+shadcn/ui still uses `forwardRef` internally for backward compat. When writing your own wrappers:
+
+```tsx
+// ✅ DO — React 19 style: ref as a prop
+interface InputWithLabelProps extends React.ComponentProps<"input"> {
+  label: string;
+  error?: string;
+}
+
+export function InputWithLabel({ label, error, id, ref, ...props }: InputWithLabelProps) {
+  const inputId = id ?? label.toLowerCase().replace(/\s+/g, "-");
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={inputId}>{label}</Label>
+      <Input id={inputId} ref={ref} aria-invalid={!!error} {...props} />
+      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+    </div>
+  );
+}
+```
+
+```tsx
+// ✅ ALSO OK — extending shadcn component types directly
+import { Button, type ButtonProps } from "@/components/ui/button";
+
+interface IconButtonProps extends ButtonProps {
+  icon: React.ReactNode;
+  label: string; // Accessible label (required)
+}
+
+export function IconButton({ icon, label, ...props }: IconButtonProps) {
+  return (
+    <Button size="icon" aria-label={label} {...props}>
+      {icon}
+    </Button>
+  );
+}
+```
+
+**Rules:**
+- Use `React.ComponentProps<"element">` to derive HTML prop types — not `React.HTMLAttributes`.
+- For shadcn wrappers, extend the component's exported Props type (e.g., `ButtonProps`).
+- Always spread remaining props to the underlying element so consumers can pass `className`, `data-*`, etc.
+
+---
+
+## Compound Components
+
+For complex interactive widgets, use the compound component pattern:
+
+```tsx
+// ✅ DO — compound component for a stat card
+// components/stat-card.tsx
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { cn } from "@/lib/utils";
+
+function StatCardRoot({ className, children }: { className?: string; children: React.ReactNode }) {
+  return <Card className={cn("relative overflow-hidden", className)}>{children}</Card>;
+}
+
+function StatCardTitle({ children }: { children: React.ReactNode }) {
+  return (
+    <CardHeader className="pb-2">
+      <CardTitle className="text-sm font-medium text-muted-foreground">{children}</CardTitle>
+    </CardHeader>
+  );
+}
+
+function StatCardValue({ children }: { children: React.ReactNode }) {
+  return (
+    <CardContent>
+      <div className="text-2xl font-bold">{children}</div>
+    </CardContent>
+  );
+}
+
+function StatCardTrend({
+  value,
+  direction,
+}: {
+  value: string;
+  direction: "up" | "down";
+}) {
+  return (
+    <p
+      className={cn(
+        "text-xs",
+        direction === "up" ? "text-emerald-600" : "text-red-600"
+      )}
+    >
+      {direction === "up" ? "↑" : "↓"} {value}
+    </p>
+  );
+}
+
+export const StatCard = Object.assign(StatCardRoot, {
+  Title: StatCardTitle,
+  Value: StatCardValue,
+  Trend: StatCardTrend,
+});
+
+// Usage:
+// <StatCard>
+//   <StatCard.Title>Revenue</StatCard.Title>
+//   <StatCard.Value>$45,231</StatCard.Value>
+//   <StatCard.Trend value="12% from last month" direction="up" />
+// </StatCard>
+```
+
+**Rules:**
+- Use `Object.assign` to attach subcomponents — enables `StatCard.Title` syntax without a context provider.
+- Use context (`createContext`) only when subcomponents need shared state (e.g., accordion, tabs).
+- Prefer shadcn's built-in compound components (Accordion, Dialog, DropdownMenu) over building your own.
+
+---
+
+## Form Components with useActionState
+
+Use React 19's `useActionState` (not the deprecated `useFormState`) for server action forms:
+
+```tsx
+// ✅ DO — form with useActionState and shadcn/ui components
+"use client";
+
+import { useActionState } from "react";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { SubmitButton } from "@/components/submit-button";
+import { createPost } from "@/lib/actions/posts";
+
+export function CreatePostForm() {
+  const [state, formAction] = useActionState(createPost, {
+    errors: {},
+    message: "",
+  });
+
+  return (
+    <form action={formAction} className="space-y-4">
+      <div className="space-y-2">
+        <Label htmlFor="title">Title</Label>
+        <Input
+          id="title"
+          name="title"
+          aria-describedby={state.errors.title ? "title-error" : undefined}
+          aria-invalid={!!state.errors.title}
+        />
+        {state.errors.title ? (
+          <p id="title-error" className="text-sm text-destructive">
+            {state.errors.title[0]}
+          </p>
+        ) : null}
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="content">Content</Label>
+        <Textarea id="content" name="content" />
+        {state.errors.content ? (
+          <p className="text-sm text-destructive">{state.errors.content[0]}</p>
+        ) : null}
+      </div>
+
+      {state.message ? (
+        <p className="text-sm text-destructive">{state.message}</p>
+      ) : null}
+
+      <SubmitButton>Create Post</SubmitButton>
+    </form>
+  );
+}
+```
+
+**Rules:**
+- Use `useActionState` — not `useFormState` (deprecated in React 19).
+- The initial state shape must match what the server action returns.
+- Connect error messages to inputs via `aria-describedby` and `aria-invalid`.
+- Use `useFormStatus` only inside a component that is a **child** of a `<form>`. It does not work in the same component that renders the form.
+
+---
+
+## Dialog and Sheet Patterns
+
+```tsx
+// ✅ DO — controlled dialog with form
+"use client";
+
+import { useState } from "react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+
+export function EditProfileDialog() {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button variant="outline">Edit Profile</Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Edit profile</DialogTitle>
+          <DialogDescription>
+            Make changes to your profile. Click save when done.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          action={async (formData: FormData) => {
+            await updateProfile(formData);
+            setOpen(false); // Close on success
+          }}
+        >
+          {/* form fields */}
+          <DialogFooter>
+            <Button type="submit">Save changes</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+```
+
+**Rules:**
+- Always include `DialogDescription` — screen readers need it. If you must hide it visually, use `className="sr-only"`.
+- Use `asChild` on `DialogTrigger` to compose with your own button — avoids nested `<button>` elements.
+- Close the dialog after a successful mutation, not before.
+- For mobile-friendly patterns, use `Sheet` (slides from edge) instead of `Dialog` on small screens.
+
+---
+
+## Data Table Pattern
+
+Use `@tanstack/react-table` with shadcn's DataTable for complex tables:
+
+```tsx
+// ✅ DO — column definitions as a separate const
+// components/users/columns.tsx
+"use client";
+
+import { ColumnDef } from "@tanstack/react-table";
+import { Badge } from "@/components/ui/badge";
+import type { User } from "@/lib/db/schema";
+
+export const columns: ColumnDef<User>[] = [
+  {
+    accessorKey: "name",
+    header: "Name",
+  },
+  {
+    accessorKey: "email",
+    header: "Email",
+  },
+  {
+    accessorKey: "role",
+    header: "Role",
+    cell: ({ row }) => <Badge variant="outline">{row.getValue("role")}</Badge>,
+  },
+];
+```
+
+```tsx
+// ✅ DO — the server component page passes data to the client table
+// app/(dashboard)/users/page.tsx
+import { db } from "@/lib/db";
+import { DataTable } from "@/components/ui/data-table";
+import { columns } from "@/components/users/columns";
+
+export default async function UsersPage() {
+  const users = await db.query.users.findMany();
+  return <DataTable columns={columns} data={users} />;
+}
+```
+
+**Rules:**
+- Column definitions are `"use client"` because they contain React components in `cell`.
+- The page component stays a server component — it fetches data and passes it as props.
+- Add server-side pagination for tables with >50 rows (see data.mdc for query patterns).
+
+---
+
+## Accessibility Checklist
+
+Every component you build MUST meet these:
+
+1. **Interactive elements** — use semantic HTML (`<button>`, `<a>`, `<input>`), never `<div onClick>`.
+2. **Labels** — every form input has a `<Label>` with matching `htmlFor`. Every icon button has `aria-label`.
+3. **Focus management** — dialogs trap focus, menu items are arrow-key navigable (shadcn handles this via Radix).
+4. **Color contrast** — don't override shadcn's color tokens unless you verify WCAG AA (4.5:1 for text).
+5. **Loading states** — use `aria-busy="true"` on containers while loading.
+6. **Error states** — use `aria-invalid` and `aria-describedby` to connect error messages to inputs.
+7. **Keyboard navigation** — test Tab, Enter, Escape, Arrow keys. All shadcn primitives support this by default.
+
+```tsx
+// ❌ DON'T — div pretending to be a button
+<div className="cursor-pointer rounded bg-primary px-4 py-2" onClick={handleClick}>
+  Click me
+</div>
+
+// ✅ DO — actual button
+<Button onClick={handleClick}>Click me</Button>
+```
+
+**Rule:** If you find yourself adding `cursor-pointer`, `role="button"`, `tabIndex={0}`, or `onKeyDown` to a `<div>`, stop and use a real interactive element instead.

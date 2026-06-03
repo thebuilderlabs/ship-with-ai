@@ -1,0 +1,486 @@
+---
+description: "Security: auth patterns, middleware, CSRF, input validation, rate limiting, secrets management"
+globs: "middleware.ts, lib/auth/**/*.ts, app/api/**/*.ts, src/middleware.ts"
+alwaysApply: false
+---
+
+# Security — Auth, Middleware, Validation, Rate Limiting
+
+## Authentication Pattern
+
+Use a centralized auth helper. This example uses NextAuth v5 (Auth.js), but the pattern applies to Clerk, Lucia, or any provider.
+
+```ts
+// lib/auth/index.ts
+import NextAuth from "next-auth";
+import { DrizzleAdapter } from "@auth/drizzle-adapter";
+import { db } from "@/lib/db";
+import GitHub from "next-auth/providers/github";
+import Google from "next-auth/providers/google";
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  adapter: DrizzleAdapter(db),
+  providers: [GitHub, Google],
+  session: { strategy: "jwt" },
+  callbacks: {
+    jwt({ token, user }) {
+      if (user) {
+        token.id = user.id;
+        token.role = user.role;
+      }
+      return token;
+    },
+    session({ session, token }) {
+      session.user.id = token.id as string;
+      session.user.role = token.role as string;
+      return session;
+    },
+  },
+  pages: {
+    signIn: "/sign-in",
+    error: "/sign-in",
+  },
+});
+```
+
+```ts
+// lib/auth/helpers.ts
+import { auth } from "./index";
+import { redirect } from "next/navigation";
+
+export async function getCurrentUser() {
+  const session = await auth();
+  return session?.user ?? null;
+}
+
+export async function requireAuth() {
+  const user = await getCurrentUser();
+  if (!user) redirect("/sign-in");
+  return user;
+}
+
+export async function requireRole(role: string) {
+  const user = await requireAuth();
+  if (user.role !== role) redirect("/unauthorized");
+  return user;
+}
+```
+
+```ts
+// ✅ DO — use in server components and server actions
+import { requireAuth } from "@/lib/auth/helpers";
+
+export default async function DashboardPage() {
+  const user = await requireAuth(); // Redirects if not authenticated
+  return <h1>Welcome, {user.name}</h1>;
+}
+
+// In a server action:
+export async function createPost(prevState: ActionState, formData: FormData) {
+  const user = await requireAuth();
+  // ... user is guaranteed to exist here
+}
+```
+
+**Rules:**
+- Define auth helpers once in `lib/auth/`. Never call `auth()` or check sessions inline.
+- `requireAuth()` for pages/actions that need any authenticated user.
+- `requireRole()` for admin-only pages/actions.
+- Auth checks go at the TOP of every server action and protected page.
+- Session strategy: use `jwt` for serverless (Vercel), `database` for long-lived servers.
+
+---
+
+## Middleware
+
+```ts
+// middleware.ts (project root)
+import { auth } from "@/lib/auth";
+import { NextResponse } from "next/server";
+
+const publicRoutes = [
+  "/",
+  "/sign-in",
+  "/sign-up",
+  "/pricing",
+  "/blog",
+  "/api/webhooks",
+];
+
+const publicPrefixes = [
+  "/blog/",
+  "/_next/",
+  "/favicon.ico",
+];
+
+function isPublicRoute(pathname: string): boolean {
+  if (publicRoutes.includes(pathname)) return true;
+  return publicPrefixes.some((prefix) => pathname.startsWith(prefix));
+}
+
+export default auth((req) => {
+  const { pathname } = req.nextUrl;
+
+  // Allow public routes
+  if (isPublicRoute(pathname)) return NextResponse.next();
+
+  // Redirect unauthenticated users
+  if (!req.auth) {
+    const signInUrl = new URL("/sign-in", req.url);
+    signInUrl.searchParams.set("callbackUrl", pathname);
+    return NextResponse.redirect(signInUrl);
+  }
+
+  return NextResponse.next();
+});
+
+export const config = {
+  matcher: [
+    // Match all routes except static files and Next.js internals
+    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+  ],
+};
+```
+
+**Rules:**
+- Use a whitelist approach — list public routes, protect everything else by default. Blacklists miss new routes.
+- Save the `callbackUrl` in search params so users return to their intended page after sign-in.
+- Middleware runs on the Edge Runtime — don't import Node.js-only modules (like Drizzle with `node-postgres`).
+- Keep middleware lightweight — it runs on every matched request. Heavy logic goes in server components.
+- The `matcher` config excludes static assets to avoid unnecessary middleware invocations.
+
+---
+
+## CSRF Protection
+
+Next.js server actions are automatically CSRF-protected (they use a server-generated token). Route handlers (`app/api/`) are NOT.
+
+```ts
+// ✅ DO — server actions are CSRF-safe by default
+// lib/actions/posts.ts
+"use server";
+export async function createPost(prevState: ActionState, formData: FormData) {
+  // CSRF protection is automatic — Next.js validates the action ID
+}
+```
+
+```ts
+// ⚠️ Route handlers need manual CSRF protection for state-changing operations
+// app/api/settings/route.ts
+import { auth } from "@/lib/auth";
+import { headers } from "next/headers";
+
+export async function POST(request: Request) {
+  const session = await auth();
+  if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+
+  // Verify the request is from your own app
+  const headersList = await headers();
+  const origin = headersList.get("origin");
+  const host = headersList.get("host");
+  if (origin && !origin.includes(host!)) {
+    return Response.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  // ... handle request
+}
+```
+
+**Rules:**
+- Prefer server actions over route handlers for mutations — you get CSRF protection for free.
+- Route handlers are for webhooks and external API integrations, not internal app mutations.
+- For webhooks: verify signatures (e.g., Stripe's `stripe.webhooks.constructEvent()`).
+- Never trust the `Referer` header alone — it can be omitted. Use `Origin` checks as defense-in-depth.
+
+---
+
+## Input Validation — Defense in Depth
+
+Validate at every layer, not just one.
+
+```
+┌──────────────────────────────────────────┐
+│  Client (optional, for UX)               │ ← Zod schema in form component
+│  ↓                                       │
+│  Server Action (required)                │ ← Zod safeParse() — see data.mdc
+│  ↓                                       │
+│  Database (required)                     │ ← Constraints, types, NOT NULL
+└──────────────────────────────────────────┘
+```
+
+```ts
+// ✅ DO — validate unknown inputs before use
+import { z } from "zod";
+
+const searchParamsSchema = z.object({
+  q: z.string().max(200).optional(),
+  page: z.coerce.number().int().positive().default(1),
+  sort: z.enum(["newest", "oldest", "popular"]).default("newest"),
+});
+
+export default async function SearchPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const raw = await searchParams;
+  const params = searchParamsSchema.parse(raw);
+  // params.q, params.page, params.sort are now typed and validated
+}
+```
+
+```ts
+// ❌ DON'T — trust searchParams/params directly
+export default async function Page({ searchParams }) {
+  const sp = await searchParams;
+  const page = parseInt(sp.page); // NaN if missing, no upper bound
+  const sort = sp.sort;           // Could be anything: "'; DROP TABLE users;--"
+}
+```
+
+**Rules:**
+- Always validate `searchParams` and `params` before using them in queries.
+- Use `z.coerce.number()` for numeric search params (they arrive as strings).
+- Use `z.enum()` to restrict sort/filter values to known options.
+- Never interpolate user input into SQL — Drizzle's query builder handles parameterization.
+- Set `max` lengths on all string inputs. An unbounded string is a DoS vector.
+
+---
+
+## Authorization — Beyond Authentication
+
+Auth checks WHO you are. Authorization checks WHAT you can do.
+
+```ts
+// ✅ DO — check ownership in server actions
+export async function updatePost(
+  prevState: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const user = await requireAuth();
+  const postId = formData.get("id") as string;
+
+  // Fetch the post and verify ownership
+  const post = await db.query.posts.findFirst({
+    where: (posts, { eq }) => eq(posts.id, postId),
+    columns: { authorId: true },
+  });
+
+  if (!post) {
+    return { errors: {}, message: "Post not found." };
+  }
+
+  if (post.authorId !== user.id && user.role !== "admin") {
+    return { errors: {}, message: "You don't have permission to edit this post." };
+  }
+
+  // Now safe to update
+  await db.update(posts).set({ /* ... */ }).where(eq(posts.id, postId));
+  revalidatePath(`/posts/${postId}`);
+  return { errors: {}, message: "" };
+}
+```
+
+```ts
+// ❌ DON'T — trust the client to only send their own resources
+export async function updatePost(prevState: ActionState, formData: FormData) {
+  const user = await requireAuth();
+  const postId = formData.get("id") as string;
+  // BAD: No ownership check. Any authenticated user can edit any post.
+  await db.update(posts).set({ /* ... */ }).where(eq(posts.id, postId));
+}
+```
+
+**Rules:**
+- EVERY mutation that targets a specific resource MUST verify the user owns it or has the right role.
+- Never rely on hiding UI elements for security — a user can call server actions directly.
+- For multi-tenant apps: EVERY query must include a `tenantId` / `organizationId` filter.
+- Consider a `can(user, "update", post)` helper for complex permission logic.
+
+---
+
+## Rate Limiting
+
+For public-facing server actions and API routes:
+
+```ts
+// lib/rate-limit.ts
+import { headers } from "next/headers";
+
+const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
+
+export async function rateLimit(
+  key: string,
+  { limit = 10, windowMs = 60_000 }: { limit?: number; windowMs?: number } = {}
+): Promise<{ success: boolean; remaining: number }> {
+  const now = Date.now();
+  const record = rateLimitMap.get(key);
+
+  if (!record || now > record.resetTime) {
+    rateLimitMap.set(key, { count: 1, resetTime: now + windowMs });
+    return { success: true, remaining: limit - 1 };
+  }
+
+  if (record.count >= limit) {
+    return { success: false, remaining: 0 };
+  }
+
+  record.count++;
+  return { success: true, remaining: limit - record.count };
+}
+
+export async function rateLimitByIp(action: string, options?: { limit?: number; windowMs?: number }) {
+  const headersList = await headers();
+  const ip = headersList.get("x-forwarded-for")?.split(",")[0] ?? "unknown";
+  return rateLimit(`${action}:${ip}`, options);
+}
+```
+
+```ts
+// ✅ DO — rate limit sensitive actions
+"use server";
+
+export async function sendPasswordReset(prevState: ActionState, formData: FormData) {
+  const { success } = await rateLimitByIp("password-reset", { limit: 3, windowMs: 300_000 });
+  if (!success) {
+    return { errors: {}, message: "Too many requests. Please try again later." };
+  }
+  // ... proceed with password reset
+}
+```
+
+**Rules:**
+- The in-memory rate limiter above works for single-server deployments. For serverless/multi-instance: use Redis (`@upstash/ratelimit`) or a database-backed counter.
+- Rate limit: sign-in attempts, password resets, email sends, any action a bot could abuse.
+- Use IP-based limiting for unauthenticated routes, user-ID-based for authenticated routes.
+- Return `429 Too Many Requests` in API routes. Return a friendly message in server actions.
+
+---
+
+## Secrets Management
+
+```ts
+// ✅ DO — access secrets from environment variables, validated at startup
+// lib/env.ts
+import { z } from "zod";
+
+const envSchema = z.object({
+  DATABASE_URL: z.string().url(),
+  NEXTAUTH_SECRET: z.string().min(32),
+  NEXTAUTH_URL: z.string().url(),
+  GITHUB_CLIENT_ID: z.string(),
+  GITHUB_CLIENT_SECRET: z.string(),
+  STRIPE_SECRET_KEY: z.string().startsWith("sk_"),
+  STRIPE_WEBHOOK_SECRET: z.string().startsWith("whsec_"),
+  NEXT_PUBLIC_APP_URL: z.string().url(),
+});
+
+// Validate on import — app fails fast if env vars are missing
+export const env = envSchema.parse(process.env);
+```
+
+```ts
+// ✅ DO — use validated env
+import { env } from "@/lib/env";
+
+const stripe = new Stripe(env.STRIPE_SECRET_KEY, { apiVersion: "2024-12-18.acacia" });
+```
+
+```ts
+// ❌ DON'T — raw process.env access scattered throughout codebase
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { ... });
+// If STRIPE_SECRET_KEY is missing, you get a runtime error deep in Stripe's SDK.
+```
+
+**Rules:**
+- Validate ALL environment variables at startup with Zod. Fail fast, not at runtime.
+- Only `NEXT_PUBLIC_*` env vars are exposed to the client. Everything else is server-only.
+- Never log environment variables, even in development.
+- Use `.env.local` for development secrets. Never commit `.env.local` or `.env.production`.
+- In CI/CD: set secrets via the platform's secret management (Vercel env vars, GitHub secrets).
+
+---
+
+## Security Headers
+
+```ts
+// next.config.ts
+import type { NextConfig } from "next";
+
+const securityHeaders = [
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+];
+
+const nextConfig: NextConfig = {
+  headers: async () => [
+    {
+      source: "/(.*)",
+      headers: securityHeaders,
+    },
+  ],
+  // ... other config
+};
+
+export default nextConfig;
+```
+
+**Rules:**
+- Set security headers in `next.config.ts` — they apply to all responses.
+- `X-Frame-Options: DENY` prevents clickjacking. Use `SAMEORIGIN` if you embed your app in iframes.
+- Add `Content-Security-Policy` for production (complex but important for XSS prevention).
+- Don't rely on these alone — they are defense-in-depth, not primary protection.
+
+---
+
+## Webhook Security
+
+```ts
+// app/api/webhooks/stripe/route.ts
+import { headers } from "next/headers";
+import Stripe from "stripe";
+import { env } from "@/lib/env";
+
+const stripe = new Stripe(env.STRIPE_SECRET_KEY, { apiVersion: "2024-12-18.acacia" });
+
+export async function POST(request: Request) {
+  const body = await request.text();
+  const headersList = await headers();
+  const signature = headersList.get("stripe-signature");
+
+  if (!signature) {
+    return Response.json({ error: "Missing signature" }, { status: 400 });
+  }
+
+  let event: Stripe.Event;
+  try {
+    event = stripe.webhooks.constructEvent(body, signature, env.STRIPE_WEBHOOK_SECRET);
+  } catch (err) {
+    console.error("Webhook signature verification failed:", err);
+    return Response.json({ error: "Invalid signature" }, { status: 400 });
+  }
+
+  // Process the verified event
+  switch (event.type) {
+    case "checkout.session.completed":
+      // Handle successful checkout
+      break;
+    case "customer.subscription.deleted":
+      // Handle subscription cancellation
+      break;
+    default:
+      console.log(`Unhandled event type: ${event.type}`);
+  }
+
+  return Response.json({ received: true });
+}
+```
+
+**Rules:**
+- ALWAYS verify webhook signatures. Never process unverified payloads.
+- Read the body as `text()`, not `json()` — signature verification needs the raw body.
+- Return `200` quickly — do heavy processing asynchronously (queue, background job).
+- Webhook routes should be in `publicRoutes` in middleware — they don't carry user sessions.
+- Handle idempotency — webhooks can be delivered multiple times.

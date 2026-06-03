@@ -1,0 +1,465 @@
+---
+description: "Native component patterns, Platform.select, conditional rendering, gesture handling, safe area, list rendering"
+globs: **/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Components — React Native UI Patterns
+
+You are building UI components for Expo SDK 52+ with React Native 0.76+ (New Architecture enabled), React 19, and Expo Router v4.
+
+## Component File Structure
+
+One component per file. Co-locate styles, types, and sub-components.
+
+```
+src/components/
+  Button/
+    index.tsx           # Main export
+    Button.tsx          # Component implementation
+    Button.test.tsx     # Tests
+    variants.ts         # Style variants if complex
+```
+
+### DO: Export with barrel files, implement in named files
+
+```tsx
+// src/components/Button/index.tsx
+export { Button } from './Button';
+export type { ButtonProps } from './Button';
+```
+
+## Core Component Pattern
+
+### DO: Use typed functional components with explicit prop interfaces
+
+```tsx
+import { Pressable, Text, type PressableProps, StyleSheet } from 'react-native';
+import { forwardRef } from 'react';
+
+type ButtonVariant = 'primary' | 'secondary' | 'ghost';
+
+interface ButtonProps extends Omit<PressableProps, 'children'> {
+  title: string;
+  variant?: ButtonVariant;
+  loading?: boolean;
+}
+
+export const Button = forwardRef<React.ComponentRef<typeof Pressable>, ButtonProps>(
+  function Button({ title, variant = 'primary', loading = false, disabled, style, ...rest }, ref) {
+    const isDisabled = disabled || loading;
+
+    return (
+      <Pressable
+        ref={ref}
+        disabled={isDisabled}
+        style={({ pressed }) => [
+          styles.base,
+          styles[variant],
+          pressed && styles.pressed,
+          isDisabled && styles.disabled,
+          typeof style === 'function' ? style({ pressed }) : style,
+        ]}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: isDisabled, busy: loading }}
+        {...rest}
+      >
+        {loading ? (
+          <ActivityIndicator color={variant === 'primary' ? '#fff' : '#0066FF'} />
+        ) : (
+          <Text style={[styles.text, styles[`${variant}Text`]]}>{title}</Text>
+        )}
+      </Pressable>
+    );
+  }
+);
+```
+
+### DON'T: Use inline styles or untyped props
+
+```tsx
+// ❌ Untyped, inline styles, no accessibility
+const Button = (props: any) => (
+  <TouchableOpacity
+    style={{ backgroundColor: 'blue', padding: 12, borderRadius: 8 }}
+    onPress={props.onPress}
+  >
+    <Text style={{ color: 'white' }}>{props.title}</Text>
+  </TouchableOpacity>
+);
+```
+
+## Pressable Over TouchableOpacity
+
+Always prefer `Pressable` over `TouchableOpacity`, `TouchableHighlight`, etc. `Pressable` is the modern, flexible API.
+
+### DO: Use Pressable with visual feedback
+
+```tsx
+<Pressable
+  onPress={onPress}
+  style={({ pressed }) => [
+    styles.card,
+    { opacity: pressed ? 0.7 : 1 },
+  ]}
+  android_ripple={{ color: 'rgba(0, 0, 0, 0.1)' }}
+>
+  {({ pressed }) => (
+    <Text style={[styles.cardText, pressed && styles.cardTextPressed]}>
+      {label}
+    </Text>
+  )}
+</Pressable>
+```
+
+### DON'T: Use deprecated Touchable components
+
+```tsx
+// ❌ Deprecated — fewer customization options
+import { TouchableOpacity } from 'react-native';
+```
+
+## Platform-Specific Code
+
+### DO: Use `Platform.select` for small divergences
+
+```tsx
+import { Platform, StyleSheet } from 'react-native';
+
+const styles = StyleSheet.create({
+  shadow: {
+    ...Platform.select({
+      ios: {
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.1,
+        shadowRadius: 4,
+      },
+      android: {
+        elevation: 4,
+      },
+    }),
+  },
+  header: {
+    paddingTop: Platform.OS === 'ios' ? 44 : 0,
+  },
+});
+```
+
+### DO: Use platform-specific files for large divergences
+
+```
+DatePicker.tsx          # Shared interface
+DatePicker.ios.tsx      # iOS implementation using @react-native-community/datetimepicker
+DatePicker.android.tsx  # Android implementation
+```
+
+```tsx
+// DatePicker.ios.tsx
+import RNDateTimePicker from '@react-native-community/datetimepicker';
+
+export function DatePicker({ value, onChange }: DatePickerProps) {
+  return (
+    <RNDateTimePicker
+      value={value}
+      mode="date"
+      display="spinner"
+      onChange={(_, date) => date && onChange(date)}
+    />
+  );
+}
+```
+
+## Safe Area Handling
+
+### DO: Use `SafeAreaView` from `react-native-safe-area-context`
+
+```tsx
+import { SafeAreaView } from 'react-native-safe-area-context';
+
+// For full-screen layouts
+export function ScreenContainer({ children }: { children: React.ReactNode }) {
+  return (
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
+      {children}
+    </SafeAreaView>
+  );
+}
+
+// For granular control with the hook
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+export function CustomHeader() {
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
+      <Text style={styles.headerTitle}>Title</Text>
+    </View>
+  );
+}
+```
+
+### DON'T: Use `SafeAreaView` from `react-native` — it's iOS-only
+
+```tsx
+// ❌ Only works on iOS, no edge control
+import { SafeAreaView } from 'react-native';
+```
+
+## List Rendering with FlashList
+
+Use `@shopify/flash-list` for all scrollable lists. It dramatically outperforms `FlatList`.
+
+### DO: Use FlashList with proper `estimatedItemSize`
+
+```tsx
+import { FlashList } from '@shopify/flash-list';
+
+interface Post {
+  id: string;
+  title: string;
+  excerpt: string;
+}
+
+function PostList({ posts }: { posts: Post[] }) {
+  return (
+    <FlashList
+      data={posts}
+      renderItem={({ item }) => <PostCard post={item} />}
+      estimatedItemSize={120}
+      keyExtractor={(item) => item.id}
+      contentContainerStyle={{ paddingHorizontal: 16 }}
+      ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
+      ListEmptyComponent={<EmptyState message="No posts yet" />}
+    />
+  );
+}
+```
+
+### DON'T: Use FlatList for long lists, or forget `estimatedItemSize`
+
+```tsx
+// ❌ FlatList is significantly slower for large lists
+import { FlatList } from 'react-native';
+
+// ❌ Missing estimatedItemSize — FlashList can't optimize without it
+<FlashList data={data} renderItem={renderItem} />
+```
+
+### DO: Extract `renderItem` to prevent re-renders
+
+```tsx
+// ✅ Stable component reference — FlashList can skip re-renders
+const PostCard = memo(function PostCard({ post }: { post: Post }) {
+  return (
+    <View style={styles.card}>
+      <Text style={styles.title}>{post.title}</Text>
+      <Text style={styles.excerpt}>{post.excerpt}</Text>
+    </View>
+  );
+});
+
+// ❌ Inline renderItem — creates new function every render
+<FlashList
+  data={posts}
+  renderItem={({ item }) => (
+    <View><Text>{item.title}</Text></View>
+  )}
+/>
+```
+
+## Gesture Handling
+
+Use `react-native-gesture-handler` for complex gestures beyond simple taps.
+
+### DO: Use Gesture API (v2) for swipe-to-dismiss
+
+```tsx
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSpring,
+  runOnJS,
+} from 'react-native-reanimated';
+
+function SwipeableCard({ onDismiss }: { onDismiss: () => void }) {
+  const translateX = useSharedValue(0);
+
+  const pan = Gesture.Pan()
+    .onUpdate((e) => {
+      translateX.value = e.translationX;
+    })
+    .onEnd((e) => {
+      if (Math.abs(e.translationX) > 150) {
+        translateX.value = withSpring(e.translationX > 0 ? 500 : -500);
+        runOnJS(onDismiss)();
+      } else {
+        translateX.value = withSpring(0);
+      }
+    });
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  return (
+    <GestureDetector gesture={pan}>
+      <Animated.View style={[styles.card, animatedStyle]}>
+        <Text>Swipe to dismiss</Text>
+      </Animated.View>
+    </GestureDetector>
+  );
+}
+```
+
+### DON'T: Use the old gesture handler API
+
+```tsx
+// ❌ Legacy API — use Gesture.Pan() instead
+import { PanGestureHandler } from 'react-native-gesture-handler';
+
+<PanGestureHandler onGestureEvent={handler}>
+  <Animated.View />
+</PanGestureHandler>
+```
+
+## Conditional Rendering
+
+### DO: Return early for loading / error / empty states
+
+```tsx
+function UserProfile({ userId }: { userId: string }) {
+  const { data: user, isLoading, error } = useUser(userId);
+
+  if (isLoading) return <ProfileSkeleton />;
+  if (error) return <ErrorCard message="Could not load profile" retry={refetch} />;
+  if (!user) return <EmptyState message="User not found" />;
+
+  return (
+    <View style={styles.container}>
+      <Avatar uri={user.avatarUrl} size={80} />
+      <Text style={styles.name}>{user.name}</Text>
+    </View>
+  );
+}
+```
+
+### DON'T: Use nested ternaries in JSX
+
+```tsx
+// ❌ Unreadable
+return (
+  <View>
+    {isLoading ? <Spinner /> : error ? <ErrorView /> : data ? <Content data={data} /> : null}
+  </View>
+);
+```
+
+## Accessibility
+
+Every interactive element must be accessible.
+
+### DO: Add proper accessibility props
+
+```tsx
+<Pressable
+  onPress={toggleFavorite}
+  accessibilityRole="button"
+  accessibilityLabel={isFavorite ? 'Remove from favorites' : 'Add to favorites'}
+  accessibilityState={{ selected: isFavorite }}
+  accessibilityHint="Double tap to toggle favorite status"
+>
+  <HeartIcon filled={isFavorite} />
+</Pressable>
+
+// For informational elements
+<Image
+  source={{ uri: product.imageUrl }}
+  accessibilityLabel={`Photo of ${product.name}`}
+  accessibilityRole="image"
+/>
+
+// For decorative elements
+<Image
+  source={require('@/assets/decoration.png')}
+  accessibilityElementsHidden
+  importantForAccessibility="no"
+/>
+```
+
+## Image Handling
+
+### DO: Use `expo-image` instead of React Native's `Image`
+
+```tsx
+import { Image } from 'expo-image';
+
+const blurhash = '|rF?hV%2WCj[ayj[a|j[az_NaeWBj@ayfRayfQfQM{M|azj[azf6fQfQIpWXofj[ayj[j[fQayWCoeoeaya}j[ayfQa{oLj?j[WB';
+
+function Avatar({ uri, size = 48 }: { uri: string; size?: number }) {
+  return (
+    <Image
+      source={{ uri }}
+      placeholder={{ blurhash }}
+      style={{ width: size, height: size, borderRadius: size / 2 }}
+      contentFit="cover"
+      transition={200}
+      recyclingKey={uri}
+    />
+  );
+}
+```
+
+### DON'T: Use `Image` from `react-native` — it lacks caching, blurhash, and transitions
+
+```tsx
+// ❌ No disk cache, no placeholder, no transitions
+import { Image } from 'react-native';
+```
+
+## KeyboardAvoidingView
+
+### DO: Handle keyboard properly for form screens
+
+```tsx
+import { KeyboardAvoidingView, Platform } from 'react-native';
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+
+// Simple case
+function LoginForm() {
+  return (
+    <KeyboardAvoidingView
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      style={styles.container}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 64 : 0}
+    >
+      <ScrollView contentContainerStyle={styles.form}>
+        <TextInput placeholder="Email" />
+        <TextInput placeholder="Password" secureTextEntry />
+        <Button title="Sign In" onPress={handleSignIn} />
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
+}
+
+// Better: use react-native-keyboard-controller for Reanimated-powered keyboard handling
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller';
+
+function BetterForm() {
+  return (
+    <KeyboardAwareScrollView bottomOffset={20}>
+      <TextInput placeholder="Email" />
+      <TextInput placeholder="Password" secureTextEntry />
+      <Button title="Sign In" onPress={handleSignIn} />
+    </KeyboardAwareScrollView>
+  );
+}
+```
+
+## Cross-References
+
+- See `styling.mdc` for StyleSheet patterns and animations
+- See `performance.mdc` for memoization and list optimization details
+- See `testing.mdc` for component testing patterns
+- See `architecture.mdc` for where components live in the project structure

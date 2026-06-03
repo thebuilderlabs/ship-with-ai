@@ -1,0 +1,455 @@
+---
+description: "SQLAlchemy 2.0 models, mapped_column, relationships, mixins, and Alembic migrations"
+globs: "**/models.py"
+alwaysApply: false
+---
+
+# SQLAlchemy 2.0 Models & Migrations
+
+## Base Model Setup
+
+Use the new `DeclarativeBase` and `MappedAsDataclass` patterns from SQLAlchemy 2.0. Never use the legacy `declarative_base()` function.
+
+### DO: Modern DeclarativeBase with type-annotated mapped columns
+
+```python
+# app/database.py
+from datetime import datetime
+from typing import Annotated
+
+from sqlalchemy import MetaData, String, func
+from sqlalchemy.ext.asyncio import (
+    AsyncAttrs,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, registry
+
+from app.config import settings
+
+# Consistent naming conventions for constraints (essential for Alembic)
+convention = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
+class Base(AsyncAttrs, DeclarativeBase):
+    metadata = MetaData(naming_convention=convention)
+
+
+# Reusable type annotations for mapped_column
+intpk = Annotated[int, mapped_column(primary_key=True)]
+str_255 = Annotated[str, mapped_column(String(255))]
+created_at = Annotated[
+    datetime, mapped_column(server_default=func.now())
+]
+updated_at = Annotated[
+    datetime,
+    mapped_column(server_default=func.now(), onupdate=func.now()),
+]
+
+# Engine and session
+engine = create_async_engine(
+    str(settings.database_url),
+    pool_size=settings.db_pool_size,
+    max_overflow=settings.db_max_overflow,
+    echo=settings.debug,
+)
+
+async_session_factory = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+```
+
+### DON'T: Use legacy 1.x declarative style
+
+```python
+# ❌ Legacy pattern — no type safety, deprecated
+from sqlalchemy import Column, Integer, String
+from sqlalchemy.ext.declarative import declarative_base
+
+Base = declarative_base()
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100))
+    email = Column(String(255))
+```
+
+---
+
+## Model Definition
+
+### DO: Use Mapped[] and mapped_column() for every column
+
+```python
+# app/domain/users/models.py
+from datetime import datetime
+
+from sqlalchemy import String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base, intpk, created_at, updated_at
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("email", name="uq_users_email"),
+    )
+
+    id: Mapped[intpk]
+    email: Mapped[str] = mapped_column(String(320), index=True)
+    hashed_password: Mapped[str] = mapped_column(String(128))
+    full_name: Mapped[str] = mapped_column(String(255))
+    bio: Mapped[str | None] = mapped_column(Text, default=None)
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[created_at]
+    updated_at: Mapped[updated_at]
+
+    # Relationships
+    posts: Mapped[list["Post"]] = relationship(
+        back_populates="author",
+        lazy="selectin",
+        cascade="all, delete-orphan",
+    )
+
+    def __repr__(self) -> str:
+        return f"<User id={self.id} email={self.email!r}>"
+```
+
+### Key column patterns
+
+```python
+# Nullable vs required — use Mapped[X | None] for nullable
+email: Mapped[str] = mapped_column(String(320))          # NOT NULL
+bio: Mapped[str | None] = mapped_column(Text)             # NULL allowed
+
+# Enum columns
+import enum
+
+class OrderStatus(enum.StrEnum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    SHIPPED = "shipped"
+    DELIVERED = "delivered"
+    CANCELLED = "cancelled"
+
+status: Mapped[OrderStatus] = mapped_column(default=OrderStatus.PENDING)
+
+# JSON columns
+from sqlalchemy.dialects.postgresql import JSONB
+
+metadata_: Mapped[dict | None] = mapped_column(
+    "metadata", JSONB, default=None
+)
+
+# UUID primary keys (when needed)
+import uuid as _uuid
+from sqlalchemy import Uuid
+
+id: Mapped[_uuid.UUID] = mapped_column(
+    Uuid, primary_key=True, default=_uuid.uuid4
+)
+```
+
+---
+
+## Mixins for Cross-Cutting Columns
+
+### DO: Use mixins for timestamp and soft-delete patterns
+
+```python
+# app/models/mixins.py
+from datetime import datetime
+
+from sqlalchemy import func
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SoftDeleteMixin:
+    deleted_at: Mapped[datetime | None] = mapped_column(default=None, index=True)
+
+    @property
+    def is_deleted(self) -> bool:
+        return self.deleted_at is not None
+```
+
+```python
+# Usage
+class User(TimestampMixin, SoftDeleteMixin, Base):
+    __tablename__ = "users"
+    ...
+```
+
+---
+
+## Relationships
+
+### DO: Always set back_populates (not backref)
+
+```python
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[intpk]
+
+    posts: Mapped[list["Post"]] = relationship(
+        back_populates="author",
+        cascade="all, delete-orphan",
+    )
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[intpk]
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+
+    author: Mapped["User"] = relationship(back_populates="posts")
+    tags: Mapped[list["Tag"]] = relationship(
+        secondary="post_tags",
+        back_populates="posts",
+        lazy="selectin",
+    )
+```
+
+### DON'T: Use string backref
+
+```python
+# ❌ Implicit, harder to trace, deprecated style
+posts = relationship("Post", backref="author")
+```
+
+### DO: Choose loading strategies deliberately
+
+```python
+# selectin — best default for collections (avoids N+1, async-safe)
+posts: Mapped[list["Post"]] = relationship(lazy="selectin")
+
+# joined — for single-valued (many-to-one) that you always need
+author: Mapped["User"] = relationship(lazy="joined")
+
+# noload / raise — for relationships you load explicitly
+audit_log: Mapped[list["AuditEntry"]] = relationship(lazy="raise")
+# Then load explicitly:
+# stmt = select(User).options(selectinload(User.audit_log))
+```
+
+### DON'T: Use lazy="dynamic" in async code
+
+```python
+# ❌ lazy="dynamic" returns a Query object — incompatible with async
+posts: Mapped[list["Post"]] = relationship(lazy="dynamic")
+```
+
+Use `lazy="write_only"` if you need the write-only pattern in 2.0:
+
+```python
+posts: Mapped[WriteOnlyMapped[list["Post"]]] = relationship(lazy="write_only")
+```
+
+---
+
+## Association Tables
+
+### DO: Use plain Table for many-to-many without extra columns
+
+```python
+from sqlalchemy import Column, ForeignKey, Table
+
+post_tags = Table(
+    "post_tags",
+    Base.metadata,
+    Column("post_id", ForeignKey("posts.id", ondelete="CASCADE"), primary_key=True),
+    Column("tag_id", ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
+)
+```
+
+### DO: Use an association model when the join has its own data
+
+```python
+class OrderItem(Base):
+    __tablename__ = "order_items"
+
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("orders.id"), primary_key=True
+    )
+    product_id: Mapped[int] = mapped_column(
+        ForeignKey("products.id"), primary_key=True
+    )
+    quantity: Mapped[int] = mapped_column(default=1)
+    unit_price: Mapped[int]  # Store in cents
+
+    order: Mapped["Order"] = relationship(back_populates="items")
+    product: Mapped["Product"] = relationship()
+```
+
+---
+
+## Indexes and Constraints
+
+### DO: Declare indexes and constraints explicitly
+
+```python
+from sqlalchemy import Index, UniqueConstraint, CheckConstraint
+
+class Product(Base):
+    __tablename__ = "products"
+    __table_args__ = (
+        UniqueConstraint("sku", name="uq_products_sku"),
+        CheckConstraint("price_cents > 0", name="positive_price"),
+        Index("ix_products_category_price", "category_id", "price_cents"),
+    )
+
+    id: Mapped[intpk]
+    sku: Mapped[str] = mapped_column(String(50))
+    price_cents: Mapped[int]
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
+```
+
+### DO: Add indexes for every foreign key and common filter column
+
+Foreign keys don't get indexed automatically in PostgreSQL. Add them.
+
+```python
+author_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+status: Mapped[OrderStatus] = mapped_column(index=True)
+```
+
+---
+
+## Alembic Migrations
+
+### Setup
+
+```python
+# alembic/env.py — async version
+from app.database import Base  # Import to register all models
+
+target_metadata = Base.metadata
+
+# In run_migrations_online(), use async engine:
+from app.database import engine
+
+async def run_async_migrations() -> None:
+    async with engine.connect() as connection:
+        await connection.run_sync(do_run_migrations)
+
+def do_run_migrations(connection):
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+```
+
+### Rules for Migrations
+
+1. **Always review auto-generated migrations** before applying. Alembic guesses — it can miss renames (sees drop+create instead) and ordering issues.
+
+2. **Name migrations descriptively:**
+   ```bash
+   alembic revision --autogenerate -m "add_users_email_index"
+   # Not: -m "update"
+   ```
+
+3. **Make migrations reversible** — always fill in `downgrade()`:
+   ```python
+   def upgrade() -> None:
+       op.add_column("users", sa.Column("avatar_url", sa.String(500)))
+
+   def downgrade() -> None:
+       op.drop_column("users", "avatar_url")
+   ```
+
+4. **Data migrations go in separate files** from schema migrations:
+   ```python
+   # 003_backfill_user_slugs.py — data only
+   def upgrade() -> None:
+       conn = op.get_bind()
+       conn.execute(
+           text("UPDATE users SET slug = lower(replace(full_name, ' ', '-')) WHERE slug IS NULL")
+       )
+   ```
+
+5. **Never import application models in migration files.** The model might change after the migration was written. Use raw SQL or `sa.table()` / `sa.column()` for data migrations.
+
+### DON'T: Import models in migrations
+
+```python
+# ❌ Model may change, breaking old migrations
+from app.domain.users.models import User
+
+def upgrade():
+    for user in session.query(User).all():  # User schema may have changed
+        ...
+```
+
+### DO: Use inline table references
+
+```python
+# ✅ Frozen snapshot of the schema at migration time
+users = sa.table("users", sa.column("id"), sa.column("slug"), sa.column("full_name"))
+
+def upgrade():
+    conn = op.get_bind()
+    conn.execute(users.update().values(slug=func.lower(users.c.full_name)))
+```
+
+---
+
+## Query Patterns (2.0 Style)
+
+### DO: Use select() — never use the legacy session.query()
+
+```python
+from sqlalchemy import select
+
+# Simple fetch
+stmt = select(User).where(User.id == user_id)
+result = await session.execute(stmt)
+user = result.scalar_one_or_none()
+
+# Filter with multiple conditions
+stmt = (
+    select(User)
+    .where(User.is_active == True, User.created_at >= cutoff)
+    .order_by(User.created_at.desc())
+    .limit(20)
+    .offset(0)
+)
+users = (await session.execute(stmt)).scalars().all()
+
+# Exists check
+stmt = select(select(User).where(User.email == email).exists())
+exists = (await session.execute(stmt)).scalar()
+```
+
+### DON'T: Use legacy Query API
+
+```python
+# ❌ SQLAlchemy 1.x style — not async-compatible
+user = session.query(User).filter_by(id=user_id).first()
+users = session.query(User).filter(User.is_active).all()
+```
+
+---
+
+## Cross-References
+
+- Pydantic schemas for serializing models → see `schemas.mdc`
+- Async session lifecycle → see `async.mdc`
+- Database test isolation → see `testing.mdc`
+- Service layer querying patterns → see `architecture.mdc`

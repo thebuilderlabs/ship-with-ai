@@ -1,0 +1,488 @@
+---
+description: "Route patterns, request/response handling, status codes, pagination, filtering, and file uploads"
+globs: "**/router.py"
+alwaysApply: false
+---
+
+# Endpoint Patterns
+
+## Route Fundamentals
+
+Every route must have: explicit return type annotation, correct status code, and typed parameters. FastAPI uses these for OpenAPI docs and runtime validation.
+
+### DO: Explicit return types and status codes
+
+```python
+from fastapi import APIRouter, status
+
+router = APIRouter()
+
+
+@router.get("/{product_id}")
+async def get_product(
+    product_id: int,
+    service: ProductServiceDep,
+) -> ProductResponse:
+    product = await service.get_by_id(product_id)
+    return ProductResponse.model_validate(product)
+
+
+@router.post("/", status_code=status.HTTP_201_CREATED)
+async def create_product(
+    data: ProductCreate,
+    service: ProductServiceDep,
+    current_user: CurrentUser,
+) -> ProductResponse:
+    product = await service.create(data, created_by=current_user.id)
+    return ProductResponse.model_validate(product)
+
+
+@router.delete("/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_product(
+    product_id: int,
+    service: ProductServiceDep,
+    current_user: CurrentUser,
+) -> None:
+    await service.delete(product_id, deleted_by=current_user.id)
+```
+
+### DON'T: Implicit 200 for creates, missing types
+
+```python
+# ❌ Returns 200 for create (should be 201), no return type
+@router.post("/")
+async def create_product(data: ProductCreate, db: DbSession):
+    product = Product(**data.model_dump())
+    db.add(product)
+    await db.commit()
+    return product  # Untyped — could leak ORM internals
+```
+
+---
+
+## HTTP Method Mapping
+
+| Operation            | Method   | Status Code | Returns           |
+| -------------------- | -------- | ----------- | ----------------- |
+| List resources       | GET      | 200         | PaginatedResponse |
+| Get single resource  | GET      | 200         | Resource          |
+| Create resource      | POST     | 201         | Resource          |
+| Full update          | PUT      | 200         | Resource          |
+| Partial update       | PATCH    | 200         | Resource          |
+| Delete resource      | DELETE   | 204         | None              |
+| Action on resource   | POST     | 200/202     | Result/Accepted   |
+
+---
+
+## Path Parameters
+
+### DO: Use typed path parameters with constraints
+
+```python
+from typing import Annotated
+from fastapi import Path
+
+
+@router.get("/{product_id}")
+async def get_product(
+    product_id: Annotated[int, Path(gt=0, description="Product ID")],
+    service: ProductServiceDep,
+) -> ProductResponse:
+    return ProductResponse.model_validate(await service.get_by_id(product_id))
+```
+
+### DO: Use Enum for constrained path values
+
+```python
+from enum import StrEnum
+
+
+class ExportFormat(StrEnum):
+    CSV = "csv"
+    JSON = "json"
+    XLSX = "xlsx"
+
+
+@router.get("/export/{format}")
+async def export_data(
+    format: ExportFormat,
+    service: ExportServiceDep,
+) -> StreamingResponse:
+    return await service.export(format)
+```
+
+---
+
+## Query Parameters
+
+### DO: Use Annotated + Query for filter/sort/pagination
+
+```python
+from typing import Annotated
+from fastapi import Query
+
+
+@router.get("/")
+async def list_products(
+    service: ProductServiceDep,
+    # Pagination
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    # Filtering
+    category_id: Annotated[int | None, Query()] = None,
+    min_price: Annotated[int | None, Query(ge=0)] = None,
+    max_price: Annotated[int | None, Query(ge=0)] = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    # Sorting
+    sort_by: Annotated[
+        Literal["created_at", "price", "name"], Query()
+    ] = "created_at",
+    sort_order: Annotated[Literal["asc", "desc"], Query()] = "desc",
+) -> PaginatedResponse[ProductResponse]:
+    ...
+```
+
+### DO: Group complex query params in a dependency
+
+```python
+# app/domain/products/dependencies.py
+from dataclasses import dataclass
+
+
+@dataclass
+class ProductFilters:
+    category_id: int | None = None
+    min_price: int | None = None
+    max_price: int | None = None
+    search: str | None = None
+    is_active: bool = True
+
+
+def get_product_filters(
+    category_id: Annotated[int | None, Query()] = None,
+    min_price: Annotated[int | None, Query(ge=0)] = None,
+    max_price: Annotated[int | None, Query(ge=0)] = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    is_active: Annotated[bool, Query()] = True,
+) -> ProductFilters:
+    return ProductFilters(
+        category_id=category_id,
+        min_price=min_price,
+        max_price=max_price,
+        search=search,
+        is_active=is_active,
+    )
+
+
+ProductFiltersDep = Annotated[ProductFilters, Depends(get_product_filters)]
+```
+
+```python
+# Router stays clean
+@router.get("/")
+async def list_products(
+    service: ProductServiceDep,
+    filters: ProductFiltersDep,
+    pagination: PaginationDep,
+) -> PaginatedResponse[ProductResponse]:
+    items, total = await service.list_filtered(filters, pagination)
+    ...
+```
+
+---
+
+## Request Body
+
+### DO: One Pydantic schema per endpoint body
+
+```python
+@router.post("/", status_code=201)
+async def create_order(
+    data: OrderCreate,  # Pydantic model — auto-validated
+    service: OrderServiceDep,
+    current_user: CurrentUser,
+) -> OrderResponse:
+    order = await service.create(data, user_id=current_user.id)
+    return OrderResponse.model_validate(order)
+```
+
+### DO: Use PATCH with optional fields for partial updates
+
+```python
+class ProductUpdate(AppSchema):
+    name: str | None = None
+    description: str | None = None
+    price_cents: int | None = Field(default=None, gt=0)
+
+
+@router.patch("/{product_id}")
+async def update_product(
+    product_id: int,
+    data: ProductUpdate,
+    service: ProductServiceDep,
+) -> ProductResponse:
+    # Only send non-None fields to service
+    update_data = data.model_dump(exclude_unset=True)
+    product = await service.update(product_id, update_data)
+    return ProductResponse.model_validate(product)
+```
+
+The key is `exclude_unset=True` — distinguishes between "field not sent" and "field explicitly set to None".
+
+### DON'T: Use dict or **kwargs for request data
+
+```python
+# ❌ No validation, no docs
+@router.post("/")
+async def create_product(data: dict):
+    ...
+```
+
+---
+
+## Response Models
+
+### DO: Use response_model_exclude for quick filtering
+
+```python
+# When you need a slight variant of an existing schema
+@router.get("/me", response_model_exclude={"hashed_password"})
+async def get_current_user(current_user: CurrentUser) -> User:
+    return current_user
+```
+
+But prefer a dedicated response schema for anything non-trivial.
+
+### DO: Document error responses for OpenAPI
+
+```python
+@router.get(
+    "/{product_id}",
+    responses={
+        404: {"description": "Product not found"},
+        403: {"description": "Insufficient permissions"},
+    },
+)
+async def get_product(product_id: int, service: ProductServiceDep) -> ProductResponse:
+    ...
+```
+
+---
+
+## File Uploads
+
+### DO: Use UploadFile with validation
+
+```python
+from fastapi import File, UploadFile, HTTPException
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
+
+
+@router.post("/{product_id}/images", status_code=201)
+async def upload_product_image(
+    product_id: int,
+    file: UploadFile = File(..., description="Product image (JPEG, PNG, WebP, max 5MB)"),
+    service: ProductServiceDep,
+    current_user: CurrentUser,
+) -> ImageResponse:
+    # Validate content type
+    if file.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid file type: {file.content_type}. Allowed: {ALLOWED_IMAGE_TYPES}",
+        )
+
+    # Validate file size by reading
+    contents = await file.read()
+    if len(contents) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=422, detail="File too large (max 5MB)")
+
+    image = await service.upload_image(product_id, contents, file.filename or "image")
+    return ImageResponse.model_validate(image)
+```
+
+### DO: Stream large files
+
+```python
+from fastapi.responses import StreamingResponse
+
+@router.get("/{report_id}/download")
+async def download_report(
+    report_id: int,
+    service: ReportServiceDep,
+) -> StreamingResponse:
+    stream, filename = await service.get_report_stream(report_id)
+    return StreamingResponse(
+        content=stream,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+```
+
+### DON'T: Load entire large files into memory
+
+```python
+# ❌ 100MB file eats server memory
+@router.get("/download/{file_id}")
+async def download(file_id: int):
+    data = await read_entire_file_to_bytes(file_id)
+    return Response(content=data, media_type="application/octet-stream")
+```
+
+---
+
+## Pagination Implementation
+
+### DO: Cursor-based pagination for large datasets
+
+```python
+from pydantic import Field
+from datetime import datetime
+
+
+class CursorPage(AppSchema, Generic[T]):
+    items: list[T]
+    next_cursor: str | None = None
+    has_more: bool
+
+
+@router.get("/feed")
+async def get_activity_feed(
+    service: FeedServiceDep,
+    cursor: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> CursorPage[ActivityResponse]:
+    items, next_cursor = await service.get_feed(cursor=cursor, limit=limit)
+    return CursorPage(
+        items=[ActivityResponse.model_validate(i) for i in items],
+        next_cursor=next_cursor,
+        has_more=next_cursor is not None,
+    )
+```
+
+### DO: Offset pagination for admin/dashboard UIs
+
+```python
+# In service
+async def list_paginated(
+    self, page: int, page_size: int
+) -> tuple[list[Product], int]:
+    # Count query
+    count_stmt = select(func.count()).select_from(Product)
+    total = (await self._db.execute(count_stmt)).scalar_one()
+
+    # Data query
+    stmt = (
+        select(Product)
+        .order_by(Product.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    items = (await self._db.execute(stmt)).scalars().all()
+    return items, total
+```
+
+---
+
+## Nested Routes
+
+### DO: Use sub-routers for nested resources
+
+```python
+# app/domain/orders/router.py
+router = APIRouter()
+
+# Order-level routes
+@router.get("/{order_id}")
+async def get_order(order_id: int, service: OrderServiceDep) -> OrderResponse:
+    ...
+
+# Order items as nested routes
+items_router = APIRouter()
+
+@items_router.get("/")
+async def list_order_items(
+    order_id: int,  # From parent path
+    service: OrderItemServiceDep,
+) -> list[OrderItemResponse]:
+    return await service.list_for_order(order_id)
+
+@items_router.post("/", status_code=201)
+async def add_order_item(
+    order_id: int,
+    data: OrderItemCreate,
+    service: OrderItemServiceDep,
+) -> OrderItemResponse:
+    ...
+
+router.include_router(items_router, prefix="/{order_id}/items", tags=["order-items"])
+```
+
+---
+
+## Background Processing
+
+### DO: Use BackgroundTasks for fire-and-forget work
+
+```python
+from fastapi import BackgroundTasks
+
+
+async def send_welcome_email(email: str, name: str) -> None:
+    """Runs after response is sent."""
+    await email_service.send_template("welcome", to=email, name=name)
+
+
+@router.post("/", status_code=201)
+async def create_user(
+    data: UserCreate,
+    service: UserServiceDep,
+    background_tasks: BackgroundTasks,
+) -> UserResponse:
+    user = await service.create(data)
+    background_tasks.add_task(send_welcome_email, user.email, user.full_name)
+    return UserResponse.model_validate(user)
+```
+
+### DON'T: Do slow work inside the request cycle
+
+```python
+# ❌ Client waits for email to send before getting response
+@router.post("/", status_code=201)
+async def create_user(data: UserCreate, service: UserServiceDep) -> UserResponse:
+    user = await service.create(data)
+    await send_welcome_email(user.email, user.full_name)  # Blocks response
+    return UserResponse.model_validate(user)
+```
+
+---
+
+## Health Check Endpoint
+
+### DO: Always include a health check
+
+```python
+# In main.py or a dedicated router
+@app.get("/health", tags=["infrastructure"])
+async def health_check(db: DbSession) -> dict[str, str]:
+    try:
+        await db.execute(text("SELECT 1"))
+        return {"status": "healthy"}
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Database connection failed",
+        )
+```
+
+---
+
+## Cross-References
+
+- Schema definitions for request/response → see `schemas.mdc`
+- Dependency injection patterns → see `architecture.mdc`
+- Auth dependencies (CurrentUser) → see `security.mdc`
+- Error handling for route failures → see `errors.mdc`
+- Async patterns for background tasks → see `async.mdc`

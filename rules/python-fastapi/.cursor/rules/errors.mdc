@@ -1,0 +1,481 @@
+---
+description: "Exception hierarchy, error handlers, structured logging, and correlation IDs"
+globs: "**/*.py"
+alwaysApply: false
+---
+
+# Error Handling & Logging
+
+## Exception Hierarchy
+
+Define a domain exception hierarchy. Services raise domain exceptions; FastAPI exception handlers translate them to HTTP responses. Never raise `HTTPException` from service code.
+
+### DO: Build a clean exception tree
+
+```python
+# app/exceptions.py
+from typing import Any
+
+
+class AppError(Exception):
+    """Base exception for all application errors."""
+
+    def __init__(self, message: str, detail: Any = None) -> None:
+        self.message = message
+        self.detail = detail
+        super().__init__(message)
+
+
+class NotFoundError(AppError):
+    """Resource not found."""
+
+    def __init__(self, resource: str, identifier: Any) -> None:
+        super().__init__(
+            message=f"{resource} not found",
+            detail={"resource": resource, "id": str(identifier)},
+        )
+
+
+class ConflictError(AppError):
+    """Resource already exists or state conflict."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message=message)
+
+
+class ValidationError(AppError):
+    """Business rule validation failure (not schema validation)."""
+
+    def __init__(self, message: str, errors: list[dict] | None = None) -> None:
+        super().__init__(message=message, detail=errors)
+
+
+class PermissionDeniedError(AppError):
+    """User lacks permission for this action."""
+
+    def __init__(self, message: str = "Permission denied") -> None:
+        super().__init__(message=message)
+
+
+class ExternalServiceError(AppError):
+    """Upstream dependency failure."""
+
+    def __init__(self, service: str, message: str) -> None:
+        super().__init__(
+            message=f"External service error: {service}",
+            detail={"service": service, "error": message},
+        )
+
+
+class RateLimitError(AppError):
+    """Too many requests."""
+
+    def __init__(self, retry_after: int = 60) -> None:
+        self.retry_after = retry_after
+        super().__init__(message="Rate limit exceeded")
+```
+
+### DON'T: Raise HTTPException from services
+
+```python
+# ❌ Service is coupled to HTTP — can't reuse in CLI, workers, etc.
+class UserService:
+    async def get_by_id(self, user_id: int) -> User:
+        user = await self._db.get(User, user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        return user
+```
+
+### DO: Raise domain exceptions from services
+
+```python
+# ✅ Service is HTTP-agnostic
+class UserService:
+    async def get_by_id(self, user_id: int) -> User:
+        user = await self._db.get(User, user_id)
+        if not user:
+            raise NotFoundError("User", user_id)
+        return user
+```
+
+---
+
+## Exception Handlers
+
+Register handlers in your app factory. Map domain exceptions to HTTP responses.
+
+### DO: Register handlers for each exception type
+
+```python
+# app/exception_handlers.py
+import logging
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.exceptions import (
+    AppError,
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+    ValidationError,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(NotFoundError)
+    async def not_found_handler(request: Request, exc: NotFoundError) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": exc.message, "detail": exc.detail},
+        )
+
+    @app.exception_handler(ConflictError)
+    async def conflict_handler(request: Request, exc: ConflictError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"error": exc.message},
+        )
+
+    @app.exception_handler(ValidationError)
+    async def validation_handler(
+        request: Request, exc: ValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"error": exc.message, "detail": exc.detail},
+        )
+
+    @app.exception_handler(PermissionDeniedError)
+    async def permission_handler(
+        request: Request, exc: PermissionDeniedError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"error": exc.message},
+        )
+
+    @app.exception_handler(RateLimitError)
+    async def rate_limit_handler(
+        request: Request, exc: RateLimitError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content={"error": exc.message},
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+    @app.exception_handler(ExternalServiceError)
+    async def external_service_handler(
+        request: Request, exc: ExternalServiceError
+    ) -> JSONResponse:
+        logger.error(
+            "External service failure",
+            extra={"service": exc.detail.get("service"), "error": exc.detail.get("error")},
+        )
+        # Don't leak internal details to client
+        return JSONResponse(
+            status_code=502,
+            content={"error": "An upstream service is temporarily unavailable"},
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled exception", exc_info=exc)
+        return JSONResponse(
+            status_code=500,
+            content={"error": "Internal server error"},
+        )
+```
+
+```python
+# app/main.py
+from app.exception_handlers import register_exception_handlers
+
+def create_app() -> FastAPI:
+    app = FastAPI(...)
+    register_exception_handlers(app)
+    ...
+    return app
+```
+
+---
+
+## Consistent Error Response Schema
+
+### DO: Use a uniform error response shape
+
+```python
+# app/domain/common/schemas.py
+from pydantic import BaseModel
+
+
+class ErrorResponse(BaseModel):
+    error: str
+    detail: dict | list | None = None
+    correlation_id: str | None = None
+```
+
+All error handlers return this shape. Clients can always parse `response.json()["error"]`.
+
+---
+
+## Correlation IDs
+
+Assign a unique ID to every request. Include it in logs and error responses for traceability.
+
+### DO: Add correlation ID middleware
+
+```python
+# app/middleware.py
+import uuid
+from contextvars import ContextVar
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+correlation_id_var: ContextVar[str] = ContextVar("correlation_id", default="")
+
+
+class CorrelationIdMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next) -> Response:
+        # Use client-provided ID or generate one
+        cid = request.headers.get("X-Correlation-ID", str(uuid.uuid4()))
+        correlation_id_var.set(cid)
+
+        response = await call_next(request)
+        response.headers["X-Correlation-ID"] = cid
+        return response
+```
+
+```python
+# Include in error responses
+from app.middleware import correlation_id_var
+
+@app.exception_handler(AppError)
+async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+    return JSONResponse(
+        status_code=...,
+        content={
+            "error": exc.message,
+            "detail": exc.detail,
+            "correlation_id": correlation_id_var.get(""),
+        },
+    )
+```
+
+---
+
+## Structured Logging
+
+### DO: Configure structured JSON logging
+
+```python
+# app/logging_config.py
+import logging
+import json
+import sys
+from datetime import datetime, timezone
+
+from app.middleware import correlation_id_var
+
+
+class JSONFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        log_data = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "correlation_id": correlation_id_var.get(""),
+        }
+        if record.exc_info and record.exc_info[1]:
+            log_data["exception"] = {
+                "type": type(record.exc_info[1]).__name__,
+                "message": str(record.exc_info[1]),
+            }
+        # Include extra fields
+        for key in ("user_id", "method", "path", "status_code", "duration_ms"):
+            if hasattr(record, key):
+                log_data[key] = getattr(record, key)
+        return json.dumps(log_data)
+
+
+def setup_logging(debug: bool = False) -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JSONFormatter())
+
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(logging.DEBUG if debug else logging.INFO)
+
+    # Quiet noisy libraries
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+```
+
+### DO: Log with context, not string interpolation
+
+```python
+# ✅ Structured — fields are queryable in log aggregators
+logger.info(
+    "Order created",
+    extra={
+        "user_id": user.id,
+        "order_id": order.id,
+        "total_cents": order.total_cents,
+    },
+)
+
+logger.warning(
+    "Payment retry",
+    extra={
+        "order_id": order.id,
+        "attempt": attempt,
+        "provider_error": str(exc),
+    },
+)
+```
+
+### DON'T: Use f-strings or % formatting in log calls
+
+```python
+# ❌ String is always constructed, even if log level filters it out
+logger.debug(f"Processing order {order_id} with {len(items)} items")
+
+# ❌ Old-style — not structured, not queryable
+logger.info("User %s created order %s" % (user_id, order_id))
+```
+
+---
+
+## Request Logging Middleware
+
+### DO: Log every request with timing
+
+```python
+import time
+import logging
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+logger = logging.getLogger("app.access")
+
+
+class RequestLoggingMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next) -> Response:
+        start = time.perf_counter()
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+
+        logger.info(
+            "Request completed",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+                "client_ip": request.client.host if request.client else None,
+            },
+        )
+        return response
+```
+
+---
+
+## Pydantic Validation Error Override
+
+FastAPI returns Pydantic validation errors with a 422 and a specific format. Optionally, normalize them to match your error schema.
+
+### DO: Customize the validation error format (optional)
+
+```python
+from fastapi.exceptions import RequestValidationError
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    errors = []
+    for error in exc.errors():
+        errors.append({
+            "field": " → ".join(str(loc) for loc in error["loc"]),
+            "message": error["msg"],
+            "type": error["type"],
+        })
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "Validation failed",
+            "detail": errors,
+            "correlation_id": correlation_id_var.get(""),
+        },
+    )
+```
+
+---
+
+## What NOT to Log
+
+- **Never log passwords, tokens, API keys, or PII** in plain text
+- **Never log full request bodies** for endpoints that accept sensitive data
+- **Never log database connection strings** with credentials
+
+```python
+# ❌ NEVER
+logger.info(f"User login: email={email}, password={password}")
+logger.debug(f"Database URL: {settings.database_url}")
+
+# ✅ Redact sensitive fields
+logger.info("User login attempt", extra={"email": email})
+```
+
+---
+
+## Error Handling in Background Tasks
+
+### DO: Catch and log errors in background tasks
+
+```python
+async def send_welcome_email(user_id: int) -> None:
+    try:
+        async with async_session_factory() as session:
+            user = await session.get(User, user_id)
+            if user:
+                await email_service.send("welcome", user.email)
+    except Exception:
+        logger.exception(
+            "Failed to send welcome email",
+            extra={"user_id": user_id},
+        )
+        # Background tasks fail silently by default — log it
+```
+
+### DON'T: Let background tasks crash silently
+
+```python
+# ❌ If this fails, no one will ever know
+async def send_welcome_email(user_id: int) -> None:
+    async with async_session_factory() as session:
+        user = await session.get(User, user_id)
+        await email_service.send("welcome", user.email)  # Crash = silent loss
+```
+
+---
+
+## Cross-References
+
+- Exception types used in services → see `architecture.mdc`
+- Testing error responses → see `testing.mdc`
+- Security-related errors (401, 403) → see `security.mdc`
+- Async error handling patterns → see `async.mdc`

@@ -1,0 +1,489 @@
+---
+description: "Pydantic v2 models, validation, serialization, computed fields, and schema design patterns"
+globs: "**/schemas.py"
+alwaysApply: false
+---
+
+# Pydantic v2 Schemas
+
+## Schema Design Philosophy
+
+Schemas are the API contract. Every endpoint gets explicit request and response schemas — never expose SQLAlchemy models directly. Use separate schemas for Create, Update, and Response.
+
+---
+
+## Base Schema Configuration
+
+### DO: Use model_config with ConfigDict
+
+```python
+# app/domain/common/schemas.py
+from pydantic import BaseModel, ConfigDict
+
+
+class AppSchema(BaseModel):
+    """Base schema all others inherit from."""
+
+    model_config = ConfigDict(
+        from_attributes=True,       # Enable ORM mode (was orm_mode in v1)
+        str_strip_whitespace=True,  # Strip leading/trailing whitespace
+        str_min_length=1,           # Reject empty strings by default
+    )
+```
+
+### DON'T: Use the Pydantic v1 Config class
+
+```python
+# ❌ Pydantic v1 style — not valid in v2
+class UserSchema(BaseModel):
+    class Config:
+        orm_mode = True
+        schema_extra = {"example": ...}
+```
+
+---
+
+## CRUD Schema Pattern
+
+### DO: Separate schemas for each operation
+
+```python
+# app/domain/users/schemas.py
+from datetime import datetime
+
+from pydantic import EmailStr, Field
+
+from app.domain.common.schemas import AppSchema
+
+
+class UserCreate(AppSchema):
+    """Schema for creating a new user."""
+
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str = Field(max_length=255)
+
+
+class UserUpdate(AppSchema):
+    """Schema for partial updates. All fields optional."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        str_strip_whitespace=True,
+        str_min_length=None,  # Allow empty strings to clear fields
+    )
+
+    email: EmailStr | None = None
+    full_name: str | None = Field(default=None, max_length=255)
+    bio: str | None = None
+
+
+class UserResponse(AppSchema):
+    """Schema returned to the client. Never includes password."""
+
+    id: int
+    email: EmailStr
+    full_name: str
+    bio: str | None
+    is_active: bool
+    created_at: datetime
+```
+
+### DON'T: Use one schema for everything
+
+```python
+# ❌ Leaks internal fields, password ends up in responses
+class User(BaseModel):
+    id: int | None = None
+    email: str
+    password: str  # Exposed in response!
+    full_name: str
+    hashed_password: str | None = None  # Internal detail leaked
+```
+
+### DO: Build response from ORM model
+
+```python
+# In router
+user = await service.create(data)
+return UserResponse.model_validate(user)
+
+# For lists
+users = await service.list_all()
+return [UserResponse.model_validate(u) for u in users]
+```
+
+---
+
+## Field Validation
+
+### DO: Use Field() for constraints and metadata
+
+```python
+from pydantic import Field
+
+class ProductCreate(AppSchema):
+    name: str = Field(max_length=200, examples=["Wireless Keyboard"])
+    description: str = Field(max_length=5000)
+    price_cents: int = Field(gt=0, le=999_999_99, description="Price in cents")
+    sku: str = Field(pattern=r"^[A-Z0-9\-]{3,20}$")
+    weight_kg: float = Field(ge=0, le=1000)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+```
+
+### DO: Use field_validator for custom logic
+
+```python
+from pydantic import field_validator
+
+class UserCreate(AppSchema):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    password_confirm: str
+
+    @field_validator("password")
+    @classmethod
+    def password_complexity(cls, v: str) -> str:
+        if not any(c.isupper() for c in v):
+            raise ValueError("Password must contain an uppercase letter")
+        if not any(c.isdigit() for c in v):
+            raise ValueError("Password must contain a digit")
+        return v
+```
+
+Note: `@field_validator` replaces v1's `@validator`. Always use `@classmethod` and `mode="after"` (default) or `mode="before"`.
+
+### DO: Use mode="before" for type coercion
+
+```python
+class FilterParams(AppSchema):
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def split_comma_string(cls, v: str | list[str]) -> list[str]:
+        if isinstance(v, str):
+            return [t.strip() for t in v.split(",") if t.strip()]
+        return v
+```
+
+---
+
+## Model Validators (Cross-Field)
+
+### DO: Use model_validator for cross-field rules
+
+```python
+from pydantic import model_validator
+
+
+class DateRangeFilter(AppSchema):
+    start_date: date
+    end_date: date
+
+    @model_validator(mode="after")
+    def validate_date_range(self) -> "DateRangeFilter":
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be >= start_date")
+        if (self.end_date - self.start_date).days > 365:
+            raise ValueError("Date range cannot exceed 1 year")
+        return self
+
+
+class DiscountCreate(AppSchema):
+    discount_type: Literal["percentage", "fixed"]
+    value: float
+
+    @model_validator(mode="after")
+    def validate_discount(self) -> "DiscountCreate":
+        if self.discount_type == "percentage" and not (0 < self.value <= 100):
+            raise ValueError("Percentage discount must be between 0 and 100")
+        if self.discount_type == "fixed" and self.value <= 0:
+            raise ValueError("Fixed discount must be positive")
+        return self
+```
+
+### DON'T: Use root_validator (v1) or __init__ hacks
+
+```python
+# ❌ Pydantic v1 pattern
+@root_validator
+def check_passwords_match(cls, values):
+    ...
+
+# ❌ Mutating after construction
+def __init__(self, **data):
+    super().__init__(**data)
+    self.computed_thing = ...
+```
+
+---
+
+## Computed Fields
+
+### DO: Use computed_field for derived properties in responses
+
+```python
+from pydantic import computed_field
+
+
+class ProductResponse(AppSchema):
+    id: int
+    name: str
+    price_cents: int
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def price_display(self) -> str:
+        return f"${self.price_cents / 100:.2f}"
+
+
+class OrderResponse(AppSchema):
+    id: int
+    items: list[OrderItemResponse]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def total_cents(self) -> int:
+        return sum(item.quantity * item.unit_price_cents for item in self.items)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def item_count(self) -> int:
+        return sum(item.quantity for item in self.items)
+```
+
+---
+
+## Serialization Control
+
+### DO: Use field serializers for custom output
+
+```python
+from pydantic import field_serializer
+
+
+class EventResponse(AppSchema):
+    id: int
+    name: str
+    starts_at: datetime
+
+    @field_serializer("starts_at")
+    def serialize_datetime(self, value: datetime) -> str:
+        return value.isoformat(timespec="seconds")
+```
+
+### DO: Exclude fields with model_config or Field
+
+```python
+class UserInternal(AppSchema):
+    """Used within services — includes hashed_password."""
+    id: int
+    email: str
+    hashed_password: str
+    is_active: bool
+
+
+class UserResponse(AppSchema):
+    """Public response — excludes internal fields."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    is_active: bool
+    # hashed_password simply not declared — never serialized
+```
+
+---
+
+## Pagination & List Responses
+
+### DO: Use a generic paginated response
+
+```python
+from typing import Generic, TypeVar
+
+from pydantic import Field
+
+T = TypeVar("T")
+
+
+class PaginatedResponse(AppSchema, Generic[T]):
+    items: list[T]
+    total: int
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    pages: int
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_next(self) -> bool:
+        return self.page < self.pages
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_prev(self) -> bool:
+        return self.page > 1
+```
+
+```python
+# Usage in router
+@router.get("/")
+async def list_products(
+    service: ProductServiceDep,
+    page: int = Query(ge=1, default=1),
+    page_size: int = Query(ge=1, le=100, default=20),
+) -> PaginatedResponse[ProductResponse]:
+    items, total = await service.list_paginated(page, page_size)
+    return PaginatedResponse(
+        items=[ProductResponse.model_validate(i) for i in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=-(-total // page_size),  # Ceiling division
+    )
+```
+
+---
+
+## Nested Schemas
+
+### DO: Compose schemas for nested resources
+
+```python
+class AddressResponse(AppSchema):
+    street: str
+    city: str
+    state: str
+    zip_code: str
+    country: str = "US"
+
+
+class OrderItemResponse(AppSchema):
+    product_id: int
+    product_name: str
+    quantity: int
+    unit_price_cents: int
+
+
+class OrderResponse(AppSchema):
+    id: int
+    status: OrderStatus
+    shipping_address: AddressResponse
+    items: list[OrderItemResponse]
+    created_at: datetime
+```
+
+### DO: Reuse schemas with different contexts via inheritance
+
+```python
+class AddressBase(AppSchema):
+    street: str = Field(max_length=255)
+    city: str = Field(max_length=100)
+    state: str = Field(max_length=2, pattern=r"^[A-Z]{2}$")
+    zip_code: str = Field(pattern=r"^\d{5}(-\d{4})?$")
+
+
+class AddressCreate(AddressBase):
+    pass
+
+
+class AddressResponse(AddressBase):
+    id: int
+    created_at: datetime
+```
+
+---
+
+## Discriminated Unions
+
+### DO: Use Literal discriminator for polymorphic payloads
+
+```python
+from typing import Annotated, Literal, Union
+
+from pydantic import Discriminator, Tag
+
+
+class EmailNotification(AppSchema):
+    type: Literal["email"] = "email"
+    recipient: EmailStr
+    subject: str
+    body: str
+
+
+class SMSNotification(AppSchema):
+    type: Literal["sms"] = "sms"
+    phone_number: str = Field(pattern=r"^\+\d{10,15}$")
+    message: str = Field(max_length=160)
+
+
+class PushNotification(AppSchema):
+    type: Literal["push"] = "push"
+    device_token: str
+    title: str
+    body: str
+
+
+NotificationCreate = Annotated[
+    EmailNotification | SMSNotification | PushNotification,
+    Field(discriminator="type"),
+]
+```
+
+```python
+@router.post("/notifications")
+async def send_notification(data: NotificationCreate) -> dict:
+    match data:
+        case EmailNotification():
+            await send_email(data)
+        case SMSNotification():
+            await send_sms(data)
+        case PushNotification():
+            await send_push(data)
+    return {"status": "queued"}
+```
+
+---
+
+## Common Pitfalls
+
+### DON'T: Use dict as a response model
+
+```python
+# ❌ No schema validation, no docs, anything could be returned
+@router.get("/user/{user_id}")
+async def get_user(user_id: int) -> dict:
+    return {"id": user_id, "maybee_name": "typo"}
+```
+
+### DON'T: Default mutable values directly
+
+```python
+# ❌ Shared mutable default
+class Config(AppSchema):
+    tags: list[str] = []  # Pydantic handles this, but use default_factory for clarity
+
+# ✅ Explicit
+class Config(AppSchema):
+    tags: list[str] = Field(default_factory=list)
+```
+
+### DON'T: Validate secrets in schemas
+
+```python
+# ❌ Secrets should never be in response schemas at all
+class UserResponse(AppSchema):
+    id: int
+    email: str
+    password: str = Field(exclude=True)  # Still leaks in .model_dump()
+```
+
+---
+
+## Cross-References
+
+- ORM models these schemas map to → see `models.mdc`
+- Using schemas in request/response → see `endpoints.mdc`
+- Error response schemas → see `errors.mdc`
+- Validation in auth flows → see `security.mdc`

@@ -1,0 +1,398 @@
+---
+description: "Error handling: error boundaries, server action errors, toast notifications, logging, Sentry integration"
+globs: "**/*.{ts,tsx}"
+alwaysApply: false
+---
+
+# Errors — Handling, Boundaries, Logging
+
+## Error Handling Philosophy
+
+Errors fall into two categories. Handle each differently:
+
+| Category | Example | User sees | Code does |
+|----------|---------|-----------|-----------|
+| **Expected** | Validation failure, "not found", duplicate email | Helpful message | Return error state, don't throw |
+| **Unexpected** | DB connection failure, null pointer, OOM | "Something went wrong" | Throw, let boundary catch, log to Sentry |
+
+**Rule:** Never throw for expected errors (validation, auth, not-found). Return structured error state. Reserve `throw` for truly unexpected failures.
+
+---
+
+## Server Action Error Pattern
+
+```ts
+// lib/actions/types.ts
+export type ActionState = {
+  errors: Record<string, string[]>;  // Field-level validation errors
+  message: string;                    // General error message
+};
+
+export const EMPTY_STATE: ActionState = { errors: {}, message: "" };
+```
+
+```ts
+// ✅ DO — structured error handling in server actions
+"use server";
+
+import { type ActionState } from "./types";
+
+export async function updateEmail(
+  prevState: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  const user = await getCurrentUser();
+  if (!user) redirect("/sign-in");
+
+  const parsed = updateEmailSchema.safeParse({
+    email: formData.get("email"),
+  });
+
+  if (!parsed.success) {
+    return {
+      errors: parsed.error.flatten().fieldErrors as Record<string, string[]>,
+      message: "",
+    };
+  }
+
+  try {
+    await db
+      .update(users)
+      .set({ email: parsed.data.email })
+      .where(eq(users.id, user.id));
+  } catch (error) {
+    // Expected: unique constraint violation
+    if ((error as any)?.code === "23505") {
+      return {
+        errors: { email: ["This email is already in use."] },
+        message: "",
+      };
+    }
+    // Unexpected: log and return generic message
+    console.error("Failed to update email:", error);
+    // Sentry.captureException(error);
+    return {
+      errors: {},
+      message: "Something went wrong. Please try again.",
+    };
+  }
+
+  revalidatePath("/settings");
+  return { errors: {}, message: "" }; // Success — empty errors, empty message
+}
+```
+
+```ts
+// ❌ DON'T — throwing in server actions (client gets unhelpful error)
+export async function updateEmail(prevState: ActionState, formData: FormData) {
+  const parsed = schema.parse(formData.get("email")); // Throws ZodError!
+  await db.update(users).set({ email: parsed }); // Throws on constraint!
+  // Client sees: "An error occurred in the Server Component"
+}
+```
+
+**Rules:**
+- Use `.safeParse()`, never `.parse()` in server actions. `parse()` throws — `safeParse()` returns a result.
+- Catch database errors and map known constraint violations to user-friendly messages.
+- Unknown errors → log + generic message. Never expose stack traces or SQL errors to the client.
+- A successful action returns `{ errors: {}, message: "" }`.
+- PostgreSQL error codes: `23505` = unique violation, `23503` = foreign key violation, `23502` = not null violation.
+
+---
+
+## Error Boundaries (error.tsx)
+
+Every route group needs an `error.tsx`. The root `app/error.tsx` is the last resort.
+
+```tsx
+// app/(dashboard)/error.tsx
+"use client";
+
+import { useEffect } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { AlertTriangle } from "lucide-react";
+
+export default function DashboardError({
+  error,
+  reset,
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  useEffect(() => {
+    // Log to error tracking service
+    console.error("Dashboard error:", error);
+    // Sentry.captureException(error);
+  }, [error]);
+
+  return (
+    <div className="flex min-h-[50dvh] items-center justify-center p-4">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-5 w-5 text-destructive" />
+            <CardTitle>Something went wrong</CardTitle>
+          </div>
+        </CardHeader>
+        <CardContent className="text-sm text-muted-foreground">
+          <p>We encountered an unexpected error. This has been reported.</p>
+          {error.digest && (
+            <p className="mt-2 font-mono text-xs">Reference: {error.digest}</p>
+          )}
+        </CardContent>
+        <CardFooter className="flex gap-2">
+          <Button onClick={reset} variant="default">
+            Try again
+          </Button>
+          <Button onClick={() => (window.location.href = "/")} variant="outline">
+            Go home
+          </Button>
+        </CardFooter>
+      </Card>
+    </div>
+  );
+}
+```
+
+**Rules:**
+- `error.tsx` must be a client component (`"use client"`).
+- `error.tsx` catches errors from child route segments and their layouts — but NOT from its own layout.
+- `app/global-error.tsx` catches errors from the root layout (it must render its own `<html>` and `<body>`).
+- `reset()` attempts to re-render the segment. It won't work if the error is deterministic (bad data). Provide a "go home" fallback.
+- `error.digest` is a hash generated in production builds — safe to show, useful for support.
+
+---
+
+## Global Error Boundary
+
+```tsx
+// app/global-error.tsx
+"use client";
+
+import { useEffect } from "react";
+
+export default function GlobalError({
+  error,
+  reset,
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  useEffect(() => {
+    console.error("Global error:", error);
+  }, [error]);
+
+  return (
+    <html lang="en">
+      <body className="flex min-h-dvh items-center justify-center bg-background font-sans text-foreground">
+        <div className="max-w-md space-y-4 p-6 text-center">
+          <h1 className="text-2xl font-bold">Something went wrong</h1>
+          <p className="text-muted-foreground">
+            The application encountered a critical error.
+          </p>
+          <button
+            onClick={reset}
+            className="rounded-md bg-primary px-4 py-2 text-primary-foreground"
+          >
+            Try again
+          </button>
+        </div>
+      </body>
+    </html>
+  );
+}
+```
+
+**Rules:**
+- `global-error.tsx` renders its own `<html>` and `<body>` — the root layout may have failed.
+- Use inline styles or basic Tailwind classes here — complex components might be part of the problem.
+- This is a last resort. If your app hits this frequently, the root layout has a bug.
+
+---
+
+## Not Found Pages
+
+```tsx
+// app/not-found.tsx
+import Link from "next/link";
+import { Button } from "@/components/ui/button";
+
+export default function NotFound() {
+  return (
+    <div className="flex min-h-[50dvh] flex-col items-center justify-center gap-4 p-4">
+      <h1 className="text-4xl font-bold">404</h1>
+      <p className="text-muted-foreground">This page doesn't exist.</p>
+      <Button asChild>
+        <Link href="/">Go home</Link>
+      </Button>
+    </div>
+  );
+}
+```
+
+```tsx
+// ✅ DO — trigger not-found in dynamic routes
+import { notFound } from "next/navigation";
+
+export default async function PostPage({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const post = await db.query.posts.findFirst({
+    where: (posts, { eq }) => eq(posts.slug, slug),
+  });
+  if (!post) notFound(); // Renders nearest not-found.tsx
+  return <article>{/* ... */}</article>;
+}
+```
+
+**Rules:**
+- Call `notFound()` — don't return a 404-like component manually. `notFound()` sets the HTTP status code.
+- Add `not-found.tsx` at route group level for context-aware 404s (dashboard vs marketing).
+
+---
+
+## Toast Notifications
+
+Use `sonner` (the toast library used by shadcn/ui) for transient feedback:
+
+```tsx
+// ✅ DO — toast for non-blocking feedback
+"use client";
+
+import { toast } from "sonner";
+import { deletePost } from "@/lib/actions/posts";
+
+export function DeletePostButton({ postId }: { postId: string }) {
+  async function handleDelete() {
+    const result = await deletePost(postId);
+
+    if (result.message) {
+      toast.error(result.message);
+    } else {
+      toast.success("Post deleted successfully.");
+    }
+  }
+
+  return (
+    <Button variant="destructive" onClick={handleDelete}>
+      Delete
+    </Button>
+  );
+}
+```
+
+**When to use toasts vs inline errors:**
+
+| Scenario | Use |
+|----------|-----|
+| Form validation failures | Inline error messages (under each field) |
+| Successful mutation | Toast (success) |
+| Non-field server error | Toast (error) |
+| Background operation completed | Toast (info) |
+| Critical, blocking error | Error boundary or inline alert |
+
+**Rules:**
+- `<Toaster />` is rendered once in root layout (see architecture.mdc). Never render it in individual pages.
+- Keep toast messages under 80 characters. No stack traces.
+- Use `toast.promise()` for optimistic feedback on async operations.
+- Toasts are for transient feedback. Persistent errors belong in the UI (alerts, banners).
+
+---
+
+## Sentry Integration
+
+```ts
+// lib/sentry.ts (or instrumentation.ts for Next.js)
+// Follow Sentry's Next.js SDK setup: https://docs.sentry.io/platforms/javascript/guides/nextjs/
+
+// sentry.client.config.ts
+import * as Sentry from "@sentry/nextjs";
+
+Sentry.init({
+  dsn: process.env.NEXT_PUBLIC_SENTRY_DSN,
+  tracesSampleRate: 0.1,         // 10% of transactions in production
+  replaysSessionSampleRate: 0,    // Enable for debugging sessions
+  replaysOnErrorSampleRate: 1.0,  // Always capture replays on errors
+  environment: process.env.NODE_ENV,
+  beforeSend(event) {
+    // Strip sensitive data
+    if (event.request?.cookies) {
+      delete event.request.cookies;
+    }
+    return event;
+  },
+});
+```
+
+```ts
+// ✅ DO — add context to Sentry errors
+import * as Sentry from "@sentry/nextjs";
+
+export async function riskyOperation(userId: string) {
+  try {
+    // ...
+  } catch (error) {
+    Sentry.withScope((scope) => {
+      scope.setUser({ id: userId });
+      scope.setTag("operation", "riskyOperation");
+      scope.setExtra("additionalData", { /* ... */ });
+      Sentry.captureException(error);
+    });
+    throw error; // Re-throw for the error boundary
+  }
+}
+```
+
+**Rules:**
+- Install `@sentry/nextjs` — it instruments both client and server automatically.
+- Use `instrumentation.ts` (Next.js) for server-side Sentry initialization.
+- Set `tracesSampleRate` low in production (0.1) — high rates are expensive.
+- Use `beforeSend` to strip cookies, tokens, and PII from error reports.
+- Add `scope.setUser()` when you have auth context — makes debugging much easier.
+- Don't log expected errors to Sentry (validation failures, 404s). Only unexpected errors.
+
+---
+
+## Logging
+
+```ts
+// lib/logger.ts
+type LogLevel = "debug" | "info" | "warn" | "error";
+
+function log(level: LogLevel, message: string, data?: Record<string, unknown>) {
+  const entry = {
+    level,
+    message,
+    timestamp: new Date().toISOString(),
+    ...data,
+  };
+
+  if (process.env.NODE_ENV === "production") {
+    // Structured JSON for log aggregation (Vercel, Datadog, etc.)
+    console[level](JSON.stringify(entry));
+  } else {
+    // Human-readable for development
+    console[level](`[${level.toUpperCase()}] ${message}`, data ?? "");
+  }
+}
+
+export const logger = {
+  debug: (msg: string, data?: Record<string, unknown>) => log("debug", msg, data),
+  info: (msg: string, data?: Record<string, unknown>) => log("info", msg, data),
+  warn: (msg: string, data?: Record<string, unknown>) => log("warn", msg, data),
+  error: (msg: string, data?: Record<string, unknown>) => log("error", msg, data),
+};
+```
+
+**Rules:**
+- Use structured logging (JSON) in production — log aggregators parse it automatically.
+- Log at appropriate levels: `info` for events, `warn` for recoverable issues, `error` for failures.
+- Include context: user ID, request path, operation name. Never log passwords, tokens, or full request bodies.
+- Don't use `console.log` directly in production code. Use the logger.
+- For Vercel: logs go to Vercel's log drain automatically. For self-hosted: pipe to Datadog, Axiom, or similar.

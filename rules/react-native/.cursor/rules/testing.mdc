@@ -1,0 +1,469 @@
+---
+description: "Jest + React Native Testing Library, component tests, navigation tests, snapshot testing dos/don'ts"
+globs: **/*.{test,spec}.{tsx,ts}
+alwaysApply: false
+---
+
+# Testing — Jest, RNTL & Test Patterns
+
+You are writing tests for an Expo SDK 52+ app using Jest and React Native Testing Library (RNTL). Tests must be fast, deterministic, and test behavior — not implementation details.
+
+## Test Setup
+
+### DO: Configure Jest properly for Expo
+
+```js
+// jest.config.js
+module.exports = {
+  preset: 'jest-expo',
+  setupFilesAfterSetup: ['./jest.setup.ts'],
+  transformIgnorePatterns: [
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?)|expo(nent)?|@expo(nent)?/.*|@expo-google-fonts/.*|react-navigation|@react-navigation/.*|@sentry/react-native|native-base|react-native-svg|@shopify/flash-list)',
+  ],
+  moduleNameMapper: {
+    '^@/(.*)$': '<rootDir>/src/$1',
+  },
+  collectCoverageFrom: [
+    'src/**/*.{ts,tsx}',
+    '!src/**/*.d.ts',
+    '!src/**/index.ts', // barrel files
+  ],
+};
+```
+
+```tsx
+// jest.setup.ts
+import '@testing-library/react-native/extend-expect';
+
+// Mock expo modules that need native runtime
+jest.mock('expo-font');
+jest.mock('expo-splash-screen', () => ({
+  preventAutoHideAsync: jest.fn(),
+  hideAsync: jest.fn(),
+}));
+
+// Mock MMKV
+jest.mock('react-native-mmkv', () => {
+  const store = new Map<string, string>();
+  return {
+    MMKV: jest.fn().mockImplementation(() => ({
+      getString: (key: string) => store.get(key),
+      set: (key: string, value: string) => store.set(key, String(value)),
+      delete: (key: string) => store.delete(key),
+      getBoolean: (key: string) => {
+        const v = store.get(key);
+        return v === 'true' ? true : v === 'false' ? false : undefined;
+      },
+      clearAll: () => store.clear(),
+    })),
+  };
+});
+```
+
+## Testing Philosophy
+
+1. **Test behavior, not implementation.** Query by role/text/testID — never by component internals.
+2. **One behavior per test.** Each `it()` tests one user-visible outcome.
+3. **Arrange-Act-Assert.** Clear structure in every test.
+4. **No testing of library code.** Don't test that React Navigation navigates or that TanStack Query caches.
+
+## Component Testing
+
+### DO: Test what the user sees and does
+
+```tsx
+// src/features/auth/components/LoginForm.test.tsx
+import { render, screen, fireEvent, waitFor } from '@testing-library/react-native';
+import { LoginForm } from './LoginForm';
+
+// Mock the mutation hook, not the entire API layer
+const mockLogin = jest.fn();
+jest.mock('../hooks/useLogin', () => ({
+  useLogin: () => ({
+    mutate: mockLogin,
+    isPending: false,
+  }),
+}));
+
+describe('LoginForm', () => {
+  beforeEach(() => {
+    mockLogin.mockClear();
+  });
+
+  it('submits email and password when form is valid', async () => {
+    render(<LoginForm />);
+
+    // Act: fill in the form
+    fireEvent.changeText(screen.getByPlaceholderText('Email'), 'user@example.com');
+    fireEvent.changeText(screen.getByPlaceholderText('Password'), 'securepass123');
+    fireEvent.press(screen.getByRole('button', { name: 'Sign In' }));
+
+    // Assert
+    await waitFor(() => {
+      expect(mockLogin).toHaveBeenCalledWith({
+        email: 'user@example.com',
+        password: 'securepass123',
+      });
+    });
+  });
+
+  it('shows validation error for invalid email', async () => {
+    render(<LoginForm />);
+
+    fireEvent.changeText(screen.getByPlaceholderText('Email'), 'not-an-email');
+    fireEvent.press(screen.getByRole('button', { name: 'Sign In' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Enter a valid email')).toBeOnTheScreen();
+    });
+  });
+
+  it('disables submit button while logging in', () => {
+    // Override the hook for this test
+    jest.spyOn(require('../hooks/useLogin'), 'useLogin').mockReturnValue({
+      mutate: mockLogin,
+      isPending: true,
+    });
+
+    render(<LoginForm />);
+
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();
+  });
+});
+```
+
+### DON'T: Test implementation details
+
+```tsx
+// ❌ Testing internal state, hooks, or method calls
+it('sets isValid to true', () => {
+  const { result } = renderHook(() => useLoginForm());
+  act(() => result.current.setEmail('user@test.com'));
+  expect(result.current.isValid).toBe(true); // Who cares about internal state?
+});
+
+// ❌ Querying by component tree structure
+expect(wrapper.find('TextInput').at(0).props().value).toBe('user@test.com');
+```
+
+## Query Helpers (Priority Order)
+
+Use the most accessible query first. This matches how users interact with the app.
+
+```
+1. getByRole        — best: mirrors accessibility
+2. getByText        — visible text content
+3. getByPlaceholderText — input placeholders
+4. getByLabelText   — accessibility labels
+5. getByTestId      — last resort only
+```
+
+### DO: Prefer accessible queries
+
+```tsx
+// ✅ By role + name
+screen.getByRole('button', { name: 'Submit' });
+screen.getByRole('heading', { name: 'Welcome' });
+
+// ✅ By text
+screen.getByText('No results found');
+screen.getByText(/welcome/i); // Case-insensitive
+
+// ✅ By placeholder for inputs
+screen.getByPlaceholderText('Search posts…');
+```
+
+### DON'T: Default to testID
+
+```tsx
+// ❌ Use testID only when there's no accessible alternative
+screen.getByTestId('submit-button');
+screen.getByTestId('email-input');
+```
+
+## Testing with Providers
+
+### DO: Create a reusable test wrapper
+
+```tsx
+// src/test/utils.tsx
+import { render, type RenderOptions } from '@testing-library/react-native';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ThemeProvider } from '@/lib/theme';
+
+function createTestQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+}
+
+interface WrapperProps {
+  children: React.ReactNode;
+}
+
+function AllProviders({ children }: WrapperProps) {
+  const queryClient = createTestQueryClient();
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>{children}</ThemeProvider>
+    </QueryClientProvider>
+  );
+}
+
+function customRender(ui: React.ReactElement, options?: RenderOptions) {
+  return render(ui, { wrapper: AllProviders, ...options });
+}
+
+// Re-export everything
+export * from '@testing-library/react-native';
+export { customRender as render };
+```
+
+```tsx
+// In tests — use the custom render
+import { render, screen } from '@/test/utils';
+
+it('renders profile', () => {
+  render(<ProfileCard user={mockUser} />);
+  expect(screen.getByText(mockUser.name)).toBeOnTheScreen();
+});
+```
+
+## Hook Testing
+
+### DO: Use `renderHook` for custom hooks
+
+```tsx
+import { renderHook, act, waitFor } from '@testing-library/react-native';
+import { useCounter } from './useCounter';
+
+describe('useCounter', () => {
+  it('increments the count', () => {
+    const { result } = renderHook(() => useCounter({ initial: 0 }));
+
+    act(() => result.current.increment());
+
+    expect(result.current.count).toBe(1);
+  });
+
+  it('respects max value', () => {
+    const { result } = renderHook(() => useCounter({ initial: 9, max: 10 }));
+
+    act(() => result.current.increment());
+    act(() => result.current.increment()); // Should cap at 10
+
+    expect(result.current.count).toBe(10);
+  });
+});
+```
+
+## Async Testing
+
+### DO: Use `waitFor` for async state changes
+
+```tsx
+it('loads and displays user profile', async () => {
+  // Mock the API response
+  jest.spyOn(api, 'get').mockResolvedValueOnce({
+    id: '1',
+    name: 'Jane Doe',
+    email: 'jane@example.com',
+  });
+
+  render(<ProfileScreen userId="1" />);
+
+  // Wait for loading to finish
+  await waitFor(() => {
+    expect(screen.getByText('Jane Doe')).toBeOnTheScreen();
+  });
+
+  expect(screen.getByText('jane@example.com')).toBeOnTheScreen();
+});
+```
+
+### DON'T: Use arbitrary delays
+
+```tsx
+// ❌ Flaky and slow
+it('loads data', async () => {
+  render(<ProfileScreen userId="1" />);
+  await new Promise((r) => setTimeout(r, 2000));
+  expect(screen.getByText('Jane Doe')).toBeOnTheScreen();
+});
+```
+
+## Mocking Navigation
+
+### DO: Mock Expo Router hooks
+
+```tsx
+const mockPush = jest.fn();
+const mockBack = jest.fn();
+
+jest.mock('expo-router', () => ({
+  useRouter: () => ({
+    push: mockPush,
+    back: mockBack,
+    replace: jest.fn(),
+  }),
+  useLocalSearchParams: () => ({ id: 'test-123' }),
+  Link: ({ children }: any) => children,
+}));
+
+describe('PostScreen', () => {
+  it('navigates back when back button is pressed', () => {
+    render(<PostScreen />);
+
+    fireEvent.press(screen.getByRole('button', { name: 'Go back' }));
+
+    expect(mockBack).toHaveBeenCalled();
+  });
+
+  it('navigates to author profile on author tap', () => {
+    render(<PostScreen />);
+
+    fireEvent.press(screen.getByText('By Jane Doe'));
+
+    expect(mockPush).toHaveBeenCalledWith({
+      pathname: '/profile/[id]',
+      params: { id: 'author-1' },
+    });
+  });
+});
+```
+
+## Snapshot Testing
+
+### DO: Use snapshots sparingly — only for stable, visual components
+
+```tsx
+// ✅ Small, stable leaf components
+it('matches snapshot for badge variants', () => {
+  const { toJSON } = render(<Badge type="success" label="Active" />);
+  expect(toJSON()).toMatchSnapshot();
+});
+```
+
+### DON'T: Snapshot entire screens or dynamic components
+
+```tsx
+// ❌ Massive, fragile snapshots that break on every change
+it('matches snapshot', () => {
+  const { toJSON } = render(<HomeScreen />);
+  expect(toJSON()).toMatchSnapshot(); // 500+ line snapshot nobody reads
+});
+```
+
+### DO: Prefer inline snapshots for small outputs
+
+```tsx
+it('renders correct badge style', () => {
+  const { toJSON } = render(<Badge type="error" label="Failed" />);
+  expect(toJSON()).toMatchInlineSnapshot(`
+    <View style={{ backgroundColor: '#FEE2E2', borderRadius: 4, paddingHorizontal: 8, paddingVertical: 4 }}>
+      <Text style={{ color: '#991B1B', fontSize: 12, fontWeight: '600' }}>Failed</Text>
+    </View>
+  `);
+});
+```
+
+## Testing Error States
+
+### DO: Test error boundaries and error UI
+
+```tsx
+it('shows error state when API fails', async () => {
+  jest.spyOn(api, 'get').mockRejectedValueOnce(new ApiError(500, null, 'Server error'));
+
+  render(<PostList />);
+
+  await waitFor(() => {
+    expect(screen.getByText('Something went wrong')).toBeOnTheScreen();
+  });
+
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeOnTheScreen();
+});
+
+it('retries on retry button press', async () => {
+  const getSpy = jest.spyOn(api, 'get')
+    .mockRejectedValueOnce(new ApiError(500, null))
+    .mockResolvedValueOnce([{ id: '1', title: 'Post 1' }]);
+
+  render(<PostList />);
+
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeOnTheScreen();
+  });
+
+  fireEvent.press(screen.getByRole('button', { name: 'Retry' }));
+
+  await waitFor(() => {
+    expect(screen.getByText('Post 1')).toBeOnTheScreen();
+  });
+
+  expect(getSpy).toHaveBeenCalledTimes(2);
+});
+```
+
+## Test File Naming & Placement
+
+```
+src/features/auth/components/LoginForm.tsx
+src/features/auth/components/LoginForm.test.tsx  ← Co-located
+
+src/features/auth/hooks/useLogin.ts
+src/features/auth/hooks/useLogin.test.ts         ← Co-located
+```
+
+### DON'T: Put tests in a separate `__tests__` directory tree mirroring `src`
+
+```
+// ❌ Hard to maintain — tests drift from implementation
+__tests__/features/auth/components/LoginForm.test.tsx
+```
+
+## Test Data Factories
+
+### DO: Create factories for test data
+
+```tsx
+// src/test/factories.ts
+let idCounter = 0;
+
+export function createPost(overrides: Partial<Post> = {}): Post {
+  idCounter++;
+  return {
+    id: `post-${idCounter}`,
+    title: `Test Post ${idCounter}`,
+    content: 'Lorem ipsum dolor sit amet',
+    authorId: `user-1`,
+    createdAt: new Date().toISOString(),
+    likeCount: 0,
+    isLiked: false,
+    ...overrides,
+  };
+}
+
+export function createUser(overrides: Partial<User> = {}): User {
+  idCounter++;
+  return {
+    id: `user-${idCounter}`,
+    name: `Test User ${idCounter}`,
+    email: `user${idCounter}@test.com`,
+    avatarUrl: `https://i.pravatar.cc/150?u=${idCounter}`,
+    ...overrides,
+  };
+}
+
+// Usage in tests
+const post = createPost({ title: 'Custom Title', likeCount: 42 });
+```
+
+## Cross-References
+
+- See `errors.mdc` for error boundary patterns being tested
+- See `data.mdc` for API and query patterns being mocked
+- See `components.mdc` for accessibility patterns that make testing easier

@@ -1,0 +1,487 @@
+---
+description: "Hermes optimization, list performance, image caching, bundle size, startup time, memory management"
+globs: **/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Performance — Startup, Lists, Memory & Bundle Size
+
+You are optimizing an Expo SDK 52+ app running Hermes (enabled by default on React Native 0.76+) with the New Architecture (Fabric + TurboModules). Performance budgets: app launch < 2s, 60 FPS scrolling, bundle < 10MB.
+
+## Hermes & New Architecture
+
+React Native 0.76+ has Hermes as the default engine and the New Architecture enabled by default. Key implications:
+
+- **Hermes compiles JS to bytecode at build time** — smaller bundles, faster startup
+- **JSI (JavaScript Interface)** enables synchronous native calls — no more bridge serialization
+- **Fabric** is the new rendering system — concurrent features, synchronous layout
+- You do NOT need `useNativeDriver: true` hacks — Reanimated v3 already runs on the UI thread via JSI
+
+### DO: Verify Hermes is active
+
+```tsx
+// Quick check in development
+const isHermes = () => !!(global as any).HermesInternal;
+console.log('Hermes enabled:', isHermes());
+```
+
+### DON'T: Use patterns that defeat Hermes optimizations
+
+```tsx
+// ❌ `eval` and `new Function` are not supported by Hermes
+eval('console.log("bad")');
+
+// ❌ `with` statement not supported
+with (obj) { prop; }
+
+// ❌ Proxy is supported but slow — avoid in hot paths
+const observed = new Proxy(data, handler); // ❌ In render path
+```
+
+## Startup Time Optimization
+
+### DO: Defer non-critical work
+
+```tsx
+// app/_layout.tsx
+import * as SplashScreen from 'expo-splash-screen';
+import { useEffect } from 'react';
+import { InteractionManager } from 'react-native';
+
+SplashScreen.preventAutoHideAsync();
+
+export default function RootLayout() {
+  const [fontsLoaded] = useFonts({ /* critical fonts only */ });
+
+  useEffect(() => {
+    if (fontsLoaded) {
+      SplashScreen.hideAsync();
+
+      // Defer non-critical initialization until after first render
+      InteractionManager.runAfterInteractions(() => {
+        initializeAnalytics();
+        prefetchCriticalData();
+        registerPushNotifications();
+      });
+    }
+  }, [fontsLoaded]);
+}
+```
+
+### DO: Lazy-load heavy screens
+
+```tsx
+// app/(tabs)/analytics.tsx
+import { lazy, Suspense } from 'react';
+
+const AnalyticsScreen = lazy(() => import('@/features/analytics/screens/AnalyticsScreen'));
+
+export default function AnalyticsRoute() {
+  return (
+    <Suspense fallback={<AnalyticsSkeleton />}>
+      <AnalyticsScreen />
+    </Suspense>
+  );
+}
+```
+
+### DON'T: Import everything eagerly at the root
+
+```tsx
+// ❌ All of these load at startup even if user never visits them
+import { AnalyticsScreen } from '@/features/analytics';
+import { SettingsScreen } from '@/features/settings';
+import { AdminPanel } from '@/features/admin';
+import { ChartLibrary } from 'heavy-chart-library';
+```
+
+## List Performance
+
+### DO: Use FlashList with all optimization props
+
+```tsx
+import { FlashList } from '@shopify/flash-list';
+import { memo } from 'react';
+
+// 1. Memoize the row component
+const PostCard = memo(function PostCard({ post }: { post: Post }) {
+  return (
+    <View style={styles.card}>
+      <Image source={{ uri: post.thumbnail }} style={styles.thumbnail} />
+      <View style={styles.content}>
+        <Text style={styles.title}>{post.title}</Text>
+        <Text style={styles.meta}>{post.author} · {post.readTime}</Text>
+      </View>
+    </View>
+  );
+});
+
+function PostFeed({ posts }: { posts: Post[] }) {
+  return (
+    <FlashList
+      data={posts}
+      renderItem={({ item }) => <PostCard post={item} />}
+      // 2. Always set estimatedItemSize (measure a real item)
+      estimatedItemSize={88}
+      // 3. Use keyExtractor for stable identity
+      keyExtractor={(item) => item.id}
+      // 4. Limit render window for long lists
+      drawDistance={300}
+      // 5. Override estimated size for variable-height items
+      overrideItemLayout={(layout, item) => {
+        layout.size = item.hasImage ? 200 : 88;
+      }}
+    />
+  );
+}
+```
+
+### DO: Use `getItemType` for heterogeneous lists
+
+```tsx
+<FlashList
+  data={feedItems}
+  renderItem={({ item }) => {
+    switch (item.type) {
+      case 'post': return <PostCard post={item} />;
+      case 'ad': return <AdCard ad={item} />;
+      case 'suggestion': return <SuggestionCard data={item} />;
+    }
+  }}
+  getItemType={(item) => item.type}
+  estimatedItemSize={120}
+/>
+```
+
+### DON'T: Create closures or objects in renderItem
+
+```tsx
+// ❌ New function and style object on every render of every item
+<FlashList
+  data={posts}
+  renderItem={({ item }) => (
+    <Pressable
+      onPress={() => router.push(`/post/${item.id}`)}  // ❌ New closure
+      style={{ padding: 16, marginBottom: 8 }}           // ❌ New object
+    >
+      <Text>{item.title}</Text>
+    </Pressable>
+  )}
+/>
+
+// ✅ Stable callback via useCallback or defined on the memo'd component
+const PostCard = memo(function PostCard({ post }: { post: Post }) {
+  const router = useRouter();
+  const handlePress = useCallback(() => {
+    router.push({ pathname: '/post/[id]', params: { id: post.id } });
+  }, [post.id, router]);
+
+  return (
+    <Pressable onPress={handlePress} style={styles.card}>
+      <Text style={styles.title}>{post.title}</Text>
+    </Pressable>
+  );
+});
+```
+
+## Image Performance
+
+### DO: Use `expo-image` with proper sizing and caching
+
+```tsx
+import { Image } from 'expo-image';
+
+// 1. Always specify dimensions — prevents layout shifts
+// 2. Use blurhash for placeholders — instant perceived load
+// 3. Use recyclingKey for list items — enables image reuse
+function ProductImage({ uri, blurhash }: { uri: string; blurhash: string }) {
+  return (
+    <Image
+      source={{ uri }}
+      placeholder={{ blurhash }}
+      style={styles.productImage}
+      contentFit="cover"
+      transition={200}
+      recyclingKey={uri}
+      cachePolicy="memory-disk" // Default — use it
+    />
+  );
+}
+
+const styles = StyleSheet.create({
+  productImage: {
+    width: '100%',
+    aspectRatio: 16 / 9,
+    borderRadius: 8,
+  },
+});
+```
+
+### DO: Resize images before display
+
+```tsx
+// Request appropriately sized images from your CDN
+function getImageUrl(id: string, width: number): string {
+  // Use CDN image transforms (Cloudinary, imgix, Cloudflare Images)
+  return `https://cdn.example.com/images/${id}?w=${width}&q=80&f=webp`;
+}
+
+function Avatar({ imageId, size = 48 }: { imageId: string; size?: number }) {
+  const uri = getImageUrl(imageId, size * PixelRatio.get());
+
+  return (
+    <Image
+      source={{ uri }}
+      style={{ width: size, height: size, borderRadius: size / 2 }}
+      contentFit="cover"
+    />
+  );
+}
+```
+
+### DON'T: Load full-resolution images for thumbnails
+
+```tsx
+// ❌ Loading a 4000x3000 image for a 48px avatar
+<Image source={{ uri: 'https://cdn.example.com/photos/original.jpg' }} style={{ width: 48, height: 48 }} />
+```
+
+## Memoization
+
+### DO: Memoize expensive computations and components
+
+```tsx
+import { useMemo, memo, useCallback } from 'react';
+
+// Memoize derived data
+function FilteredList({ items, searchQuery }: Props) {
+  const filteredItems = useMemo(
+    () => items.filter((item) =>
+      item.title.toLowerCase().includes(searchQuery.toLowerCase())
+    ),
+    [items, searchQuery],
+  );
+
+  return <FlashList data={filteredItems} /* ... */ />;
+}
+
+// Memoize callbacks passed to children
+function ParentScreen() {
+  const [count, setCount] = useState(0);
+
+  const handleIncrement = useCallback(() => {
+    setCount((c) => c + 1);
+  }, []);
+
+  return (
+    <View>
+      <Text>{count}</Text>
+      <ExpensiveChild onIncrement={handleIncrement} />
+    </View>
+  );
+}
+
+// Memoize components that receive stable props
+const ExpensiveChild = memo(function ExpensiveChild({ onIncrement }: { onIncrement: () => void }) {
+  // Expensive render logic
+  return <Button title="Increment" onPress={onIncrement} />;
+});
+```
+
+### DON'T: Memoize everything — it has a cost
+
+```tsx
+// ❌ Premature memoization — simple components don't need memo
+const Label = memo(({ text }: { text: string }) => (
+  <Text>{text}</Text>
+));
+
+// ❌ useMemo for trivial operations
+const fullName = useMemo(() => `${first} ${last}`, [first, last]);
+// ✅ Just compute it
+const fullName = `${first} ${last}`;
+```
+
+## Bundle Size
+
+### DO: Audit bundle size with `npx expo-atlas`
+
+```bash
+# Generate bundle analysis
+npx expo export --dump-sourcemap
+npx expo-atlas
+```
+
+### DO: Use tree-shakeable imports
+
+```tsx
+// ✅ Named import — tree-shaking removes unused exports
+import { format, parseISO } from 'date-fns';
+
+// ❌ Default import of the entire library
+import _ from 'lodash';     // ❌ Imports entire lodash (~70KB)
+import moment from 'moment'; // ❌ Imports everything (~300KB with locales)
+
+// ✅ If you must use lodash, import individual functions
+import debounce from 'lodash/debounce';
+```
+
+### DO: Choose lightweight alternatives
+
+| Heavy library | Lightweight alternative |
+|---------------|----------------------|
+| `moment` (300KB) | `date-fns` (tree-shakeable, ~5KB per fn) |
+| `lodash` (70KB) | Native JS methods or `lodash/specific` |
+| `axios` (30KB) | `fetch` (built-in) |
+| `uuid` (12KB) | `expo-crypto` `randomUUID()` |
+| `validator` (50KB) | `zod` (14KB, does more) |
+
+## Memory Management
+
+### DO: Clean up subscriptions and listeners
+
+```tsx
+function LocationTracker() {
+  useEffect(() => {
+    const subscription = Location.watchPositionAsync(
+      { accuracy: Location.Accuracy.High, timeInterval: 5000 },
+      (location) => updatePosition(location),
+    );
+
+    // ✅ Always clean up
+    return () => {
+      subscription.then((sub) => sub.remove());
+    };
+  }, []);
+}
+```
+
+### DO: Use `useFocusEffect` to pause work on unfocused screens
+
+```tsx
+import { useFocusEffect } from 'expo-router';
+
+function LiveFeed() {
+  useFocusEffect(
+    useCallback(() => {
+      // Start polling when screen is focused
+      const interval = setInterval(fetchLatest, 10_000);
+
+      return () => {
+        // Stop polling when screen is blurred
+        clearInterval(interval);
+      };
+    }, []),
+  );
+}
+```
+
+### DON'T: Accumulate data in state without bounds
+
+```tsx
+// ❌ Messages array grows forever — memory leak
+const [messages, setMessages] = useState<Message[]>([]);
+
+socket.on('message', (msg) => {
+  setMessages((prev) => [...prev, msg]); // ❌ Unbounded growth
+});
+
+// ✅ Cap the buffer
+const MAX_MESSAGES = 500;
+socket.on('message', (msg) => {
+  setMessages((prev) => [...prev.slice(-MAX_MESSAGES + 1), msg]);
+});
+```
+
+## Animation Performance
+
+### DO: Keep animations on the UI thread
+
+```tsx
+import Animated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
+
+// ✅ Runs entirely on UI thread — 60 FPS guaranteed
+function ScaleButton({ children }: { children: React.ReactNode }) {
+  const scale = useSharedValue(1);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+  }));
+
+  return (
+    <Pressable
+      onPressIn={() => { scale.value = withSpring(0.95); }}
+      onPressOut={() => { scale.value = withSpring(1); }}
+    >
+      <Animated.View style={animatedStyle}>{children}</Animated.View>
+    </Pressable>
+  );
+}
+```
+
+### DON'T: Trigger JS-side state changes during animations
+
+```tsx
+// ❌ setState during animation causes JS thread work — jank
+const animatedStyle = useAnimatedStyle(() => {
+  runOnJS(setIsExpanded)(progress.value > 0.5); // ❌ React re-render during animation
+  return { height: progress.value * 200 };
+});
+
+// ✅ Derive everything from shared values on the UI thread
+const animatedStyle = useAnimatedStyle(() => ({
+  height: progress.value * 200,
+  opacity: progress.value > 0.5 ? 1 : 0.5,
+}));
+```
+
+## Rendering Performance
+
+### DO: Avoid unnecessary re-renders with proper state splitting
+
+```tsx
+// ❌ Single giant state object — any change re-renders everything
+const [state, setState] = useState({
+  user: null,
+  theme: 'light',
+  notifications: [],
+  isModalOpen: false,
+});
+
+// ✅ Split state by update frequency
+const [theme, setTheme] = useState('light');              // Rarely changes
+const [isModalOpen, setIsModalOpen] = useState(false);    // Changes independently
+const [notifications, setNotifications] = useState([]);   // Frequent updates
+
+// ✅ Or use Zustand with selectors
+const theme = useAppStore((s) => s.theme);   // Only re-renders when theme changes
+```
+
+### DO: Profile with React DevTools and Flipper
+
+```bash
+# Enable React DevTools profiler
+npx react-devtools
+```
+
+```tsx
+// Use Profiler API to measure component render costs
+import { Profiler } from 'react';
+
+function onRenderCallback(id: string, phase: string, actualDuration: number) {
+  if (actualDuration > 16) { // Longer than one frame
+    console.warn(`Slow render: ${id} took ${actualDuration.toFixed(1)}ms (${phase})`);
+  }
+}
+
+<Profiler id="PostFeed" onRender={onRenderCallback}>
+  <PostFeed posts={posts} />
+</Profiler>
+```
+
+## Cross-References
+
+- See `components.mdc` for FlashList and expo-image patterns
+- See `styling.mdc` for Reanimated animation patterns
+- See `data.mdc` for query caching and stale time configuration
+- See `errors.mdc` for error state handling that doesn't block rendering

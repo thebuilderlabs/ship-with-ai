@@ -1,0 +1,525 @@
+---
+description: "Secure storage, auth flows, biometric auth, certificate pinning, input validation"
+globs: **/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Security — Auth, Secure Storage & Input Validation
+
+You are building secure features for an Expo SDK 52+ app. Assume the device can be compromised. Defense in depth: never trust the client alone.
+
+## Secure Storage
+
+### DO: Use `expo-secure-store` for sensitive tokens
+
+```tsx
+// src/lib/secureStorage.ts
+import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
+
+const TOKEN_KEY = 'auth_access_token';
+const REFRESH_TOKEN_KEY = 'auth_refresh_token';
+
+export const secureStorage = {
+  async getAccessToken(): Promise<string | null> {
+    return SecureStore.getItemAsync(TOKEN_KEY);
+  },
+
+  async setAccessToken(token: string): Promise<void> {
+    await SecureStore.setItemAsync(TOKEN_KEY, token, {
+      keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+    });
+  },
+
+  async getRefreshToken(): Promise<string | null> {
+    return SecureStore.getItemAsync(REFRESH_TOKEN_KEY);
+  },
+
+  async setRefreshToken(token: string): Promise<void> {
+    await SecureStore.setItemAsync(REFRESH_TOKEN_KEY, token, {
+      keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+    });
+  },
+
+  async clearTokens(): Promise<void> {
+    await SecureStore.deleteItemAsync(TOKEN_KEY);
+    await SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY);
+  },
+};
+```
+
+### DON'T: Store tokens in AsyncStorage, MMKV (unencrypted), or React state
+
+```tsx
+// ❌ MMKV/AsyncStorage are NOT encrypted — tokens can be extracted from device
+import { MMKV } from 'react-native-mmkv';
+const storage = new MMKV();
+storage.set('accessToken', token); // ❌ Plaintext on disk
+
+// ❌ Never hold tokens in React state or global variables
+const [token, setToken] = useState(accessToken); // ❌ Survives in memory dumps
+```
+
+**Note:** MMKV's `encryptionKey` provides basic obfuscation, NOT secure encryption. It uses a static key bundled in the app. Use `expo-secure-store` for real secrets (it uses iOS Keychain / Android Keystore).
+
+### When to use what:
+
+| Data | Storage |
+|------|---------|
+| Access/refresh tokens | `expo-secure-store` |
+| User preferences, theme | MMKV |
+| API cache | TanStack Query + MMKV persister |
+| Sensitive user data (SSN, card) | Never store locally. Fetch on-demand, display, discard. |
+
+## Authentication Flow
+
+### DO: Implement token refresh with race condition protection
+
+```tsx
+// src/features/auth/api/tokenRefresh.ts
+import { secureStorage } from '@/lib/secureStorage';
+
+let refreshPromise: Promise<string> | null = null;
+
+export async function refreshAccessToken(): Promise<string> {
+  // Deduplicate concurrent refresh attempts
+  if (refreshPromise) return refreshPromise;
+
+  refreshPromise = (async () => {
+    try {
+      const refreshToken = await secureStorage.getRefreshToken();
+      if (!refreshToken) throw new Error('No refresh token');
+
+      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+
+      if (!response.ok) {
+        // Refresh token expired — force sign out
+        await secureStorage.clearTokens();
+        throw new Error('Refresh failed');
+      }
+
+      const { accessToken, refreshToken: newRefreshToken } = await response.json();
+
+      await secureStorage.setAccessToken(accessToken);
+      await secureStorage.setRefreshToken(newRefreshToken);
+
+      return accessToken;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+```
+
+### DO: Integrate token refresh into the API client
+
+```tsx
+// src/lib/api/client.ts
+async function apiClient<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+  let token = await secureStorage.getAccessToken();
+
+  const makeRequest = async (authToken: string | null) => {
+    const headers: HeadersInit = {
+      'Content-Type': 'application/json',
+      ...(authToken && { Authorization: `Bearer ${authToken}` }),
+      ...options.headers,
+    };
+
+    return fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers });
+  };
+
+  let response = await makeRequest(token);
+
+  // Auto-refresh on 401
+  if (response.status === 401 && token) {
+    try {
+      const newToken = await refreshAccessToken();
+      response = await makeRequest(newToken);
+    } catch {
+      // Refresh failed — let the 401 propagate
+    }
+  }
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new ApiError(response.status, data);
+  }
+
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+```
+
+### DO: Build an AuthProvider that manages auth state
+
+```tsx
+// src/features/auth/AuthProvider.tsx
+import { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import { secureStorage } from '@/lib/secureStorage';
+import { useRouter } from 'expo-router';
+
+interface AuthContext {
+  isAuthenticated: boolean;
+  isLoading: boolean;
+  signIn: (email: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  user: User | null;
+}
+
+const AuthContext = createContext<AuthContext | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const router = useRouter();
+
+  // Check for existing session on mount
+  useEffect(() => {
+    (async () => {
+      try {
+        const token = await secureStorage.getAccessToken();
+        if (token) {
+          const me = await api.get<User>('/auth/me');
+          setUser(me);
+        }
+      } catch {
+        await secureStorage.clearTokens();
+      } finally {
+        setIsLoading(false);
+      }
+    })();
+  }, []);
+
+  const signIn = useCallback(async (email: string, password: string) => {
+    const { accessToken, refreshToken, user } = await api.post<AuthResponse>(
+      '/auth/sign-in',
+      { email, password },
+    );
+    await secureStorage.setAccessToken(accessToken);
+    await secureStorage.setRefreshToken(refreshToken);
+    setUser(user);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    await secureStorage.clearTokens();
+    setUser(null);
+    queryClient.clear();
+    router.replace('/(auth)/sign-in');
+  }, [router]);
+
+  return (
+    <AuthContext.Provider
+      value={{
+        isAuthenticated: !!user,
+        isLoading,
+        signIn,
+        signOut,
+        user,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}
+```
+
+## Biometric Authentication
+
+### DO: Use `expo-local-authentication` for biometrics
+
+```tsx
+// src/features/auth/hooks/useBiometricAuth.ts
+import * as LocalAuthentication from 'expo-local-authentication';
+import { useCallback, useEffect, useState } from 'react';
+
+export function useBiometricAuth() {
+  const [isAvailable, setIsAvailable] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      const compatible = await LocalAuthentication.hasHardwareAsync();
+      const enrolled = await LocalAuthentication.isEnrolledAsync();
+      setIsAvailable(compatible && enrolled);
+    })();
+  }, []);
+
+  const authenticate = useCallback(async (): Promise<boolean> => {
+    if (!isAvailable) return false;
+
+    const result = await LocalAuthentication.authenticateAsync({
+      promptMessage: 'Verify your identity',
+      cancelLabel: 'Use password',
+      disableDeviceFallback: false,   // Allow PIN/pattern fallback
+      fallbackLabel: 'Use passcode',
+    });
+
+    return result.success;
+  }, [isAvailable]);
+
+  return { isAvailable, authenticate };
+}
+
+// Usage
+function ProtectedAction() {
+  const { isAvailable, authenticate } = useBiometricAuth();
+
+  const handleSensitiveAction = async () => {
+    if (isAvailable) {
+      const authenticated = await authenticate();
+      if (!authenticated) return;
+    }
+    // Proceed with sensitive action
+    await transferFunds();
+  };
+}
+```
+
+### DON'T: Trust biometric result alone for sensitive operations
+
+```tsx
+// ❌ Biometrics verify the person, not the session
+// Always re-validate with the server for sensitive operations
+const result = await LocalAuthentication.authenticateAsync();
+if (result.success) {
+  await transferMoney(); // ❌ No server-side verification
+}
+
+// ✅ Use biometrics to unlock a stored credential, then authenticate with server
+const result = await LocalAuthentication.authenticateAsync();
+if (result.success) {
+  const token = await secureStorage.getAccessToken();
+  await api.post('/transfer', { amount }, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+```
+
+## Input Validation
+
+### DO: Validate on client AND server — client for UX, server for security
+
+```tsx
+// src/lib/validation.ts
+import { z } from 'zod';
+
+export const emailSchema = z.string().email('Enter a valid email address').trim().toLowerCase();
+
+export const passwordSchema = z
+  .string()
+  .min(8, 'Password must be at least 8 characters')
+  .max(128, 'Password is too long')
+  .regex(/[A-Z]/, 'Include at least one uppercase letter')
+  .regex(/[0-9]/, 'Include at least one number');
+
+export const displayNameSchema = z
+  .string()
+  .min(2, 'Name must be at least 2 characters')
+  .max(50, 'Name is too long')
+  .regex(/^[a-zA-Z0-9\s\-']+$/, 'Name contains invalid characters');
+```
+
+### DO: Sanitize user input before display
+
+```tsx
+// Never render raw HTML from user input
+// React Native Text doesn't execute HTML, but sanitize for API calls
+
+function sanitizeSearchQuery(query: string): string {
+  return query
+    .trim()
+    .replace(/[<>"'&]/g, '') // Strip potential injection chars
+    .slice(0, 200);          // Limit length
+}
+```
+
+### DON'T: Trust client-side validation alone
+
+```tsx
+// ❌ Client-side validation can be bypassed
+if (password.length >= 8) {
+  await api.post('/auth/register', { email, password });
+  // Server MUST re-validate. Client validation is for UX only.
+}
+```
+
+## Deep Link Security
+
+### DO: Validate deep link parameters before acting on them
+
+```tsx
+// app/reset-password/[token].tsx
+import { useLocalSearchParams, Redirect } from 'expo-router';
+import { z } from 'zod';
+
+const tokenSchema = z.string().regex(/^[a-zA-Z0-9\-_]{20,100}$/);
+
+export default function ResetPasswordRoute() {
+  const { token } = useLocalSearchParams<{ token: string }>();
+
+  // Validate the token format before using it
+  const parseResult = tokenSchema.safeParse(token);
+  if (!parseResult.success) {
+    return <Redirect href="/(auth)/sign-in" />;
+  }
+
+  return <ResetPasswordScreen token={parseResult.data} />;
+}
+```
+
+### DON'T: Blindly trust deep link params
+
+```tsx
+// ❌ Attacker can craft a deep link with arbitrary params
+const { redirectUrl } = useLocalSearchParams();
+Linking.openURL(redirectUrl); // ❌ Open redirect vulnerability
+```
+
+## Certificate Pinning
+
+For apps handling financial or health data, pin SSL certificates.
+
+### DO: Configure certificate pinning with `expo-config-plugin` or native config
+
+```tsx
+// app.json
+{
+  "expo": {
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "infoPlist": {
+              "NSAppTransportSecurity": {
+                "NSAllowsArbitraryLoads": false
+              }
+            }
+          }
+        }
+      ]
+    ]
+  }
+}
+```
+
+```tsx
+// For advanced pinning, use a library like react-native-ssl-pinning
+// or TrustKit configured in native code
+// This is configured at the native layer, not in JS
+```
+
+## Secure Communication
+
+### DO: Always use HTTPS
+
+```tsx
+// ❌ Never use HTTP for API calls
+const API_URL = 'http://api.example.com'; // ❌ Plaintext traffic
+
+// ✅ Always HTTPS
+const API_URL = 'https://api.example.com';
+```
+
+### DO: Set security headers in API requests
+
+```tsx
+const headers: HeadersInit = {
+  'Content-Type': 'application/json',
+  'X-Platform': Platform.OS,
+  'X-App-Version': Application.nativeApplicationVersion ?? '0.0.0',
+  // Helps server detect outdated/compromised clients
+};
+```
+
+## Preventing Data Leaks
+
+### DO: Mask sensitive data in the UI
+
+```tsx
+function CreditCardDisplay({ last4 }: { last4: string }) {
+  return <Text>•••• •••• •••• {last4}</Text>;
+}
+
+// Prevent screenshots of sensitive screens (Android)
+import { usePreventScreenCapture } from 'expo-screen-capture';
+
+function SensitiveScreen() {
+  usePreventScreenCapture();
+
+  return (
+    <View>
+      <Text>Sensitive financial data</Text>
+    </View>
+  );
+}
+```
+
+### DO: Clear sensitive data from memory when leaving screens
+
+```tsx
+function PaymentScreen() {
+  const [cardNumber, setCardNumber] = useState('');
+
+  // Clear card data when screen is unfocused
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        setCardNumber('');
+      };
+    }, []),
+  );
+
+  return <TextInput value={cardNumber} onChangeText={setCardNumber} />;
+}
+```
+
+### DON'T: Log sensitive data
+
+```tsx
+// ❌ Tokens, passwords, and PII in logs
+console.log('User token:', accessToken);
+console.log('Login attempt:', { email, password });
+
+// ✅ Log actions, not data
+console.log('Token refresh succeeded');
+console.log('Login attempt for user');
+```
+
+## Expo Updates Security
+
+### DO: Configure code signing for OTA updates
+
+```json
+// app.json
+{
+  "expo": {
+    "updates": {
+      "url": "https://u.expo.dev/your-project-id",
+      "codeSigningCertificate": "./code-signing/certificate.pem",
+      "codeSigningMetadata": {
+        "keyid": "main",
+        "alg": "rsa-v1_5-sha256"
+      }
+    }
+  }
+}
+```
+
+## Cross-References
+
+- See `data.mdc` for API client setup and token handling
+- See `errors.mdc` for auth error handling flows
+- See `architecture.mdc` for auth-gated routing patterns
+- See `testing.mdc` for mocking secure storage in tests

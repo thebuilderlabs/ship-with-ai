@@ -1,0 +1,435 @@
+---
+description: "Data layer: server actions, Drizzle ORM with PostgreSQL, Zod validation, caching with React cache and unstable_cache"
+globs: "lib/**/*.ts, app/**/actions.ts, src/lib/**/*.ts"
+alwaysApply: false
+---
+
+# Data — Server Actions, Drizzle ORM, Caching
+
+## Drizzle ORM Setup
+
+Single database client instance with connection pooling:
+
+```ts
+// lib/db/index.ts
+import { drizzle } from "drizzle-orm/node-postgres";
+import * as schema from "./schema";
+
+export const db = drizzle(process.env.DATABASE_URL!, { schema });
+```
+
+Drizzle 0.38+ supports passing the connection string directly to `drizzle()` — no need
+for a separate `pg.Pool` instance unless you need custom pool config.
+
+```ts
+// ❌ DON'T — unnecessary boilerplate (older pattern)
+import { Pool } from "pg";
+import { drizzle } from "drizzle-orm/node-postgres";
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+export const db = drizzle(pool, { schema });
+```
+
+**Rules:**
+- One `db` instance, exported from `lib/db/index.ts`.
+- Pass `{ schema }` to enable the relational query API (`db.query.*`).
+- Use `DATABASE_URL` from environment. Never hardcode connection strings.
+- For serverless (Vercel), use `drizzle-orm/neon-http` or `drizzle-orm/vercel-postgres` instead of `node-postgres`.
+
+---
+
+## Schema Design
+
+```ts
+// lib/db/schema.ts
+import {
+  pgTable,
+  text,
+  timestamp,
+  uuid,
+  varchar,
+  integer,
+  boolean,
+  index,
+} from "drizzle-orm/pg-core";
+import { relations } from "drizzle-orm";
+
+export const users = pgTable("users", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  email: varchar("email", { length: 255 }).notNull().unique(),
+  role: varchar("role", { length: 50 }).notNull().default("member"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const posts = pgTable(
+  "posts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    title: varchar("title", { length: 255 }).notNull(),
+    slug: varchar("slug", { length: 255 }).notNull().unique(),
+    content: text("content"),
+    published: boolean("published").notNull().default(false),
+    authorId: uuid("author_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index("posts_author_id_idx").on(table.authorId),
+    index("posts_slug_idx").on(table.slug),
+  ]
+);
+
+// Relations (for relational query API)
+export const usersRelations = relations(users, ({ many }) => ({
+  posts: many(posts),
+}));
+
+export const postsRelations = relations(posts, ({ one }) => ({
+  author: one(users, { fields: [posts.authorId], references: [users.id] }),
+}));
+
+// Type exports
+export type User = typeof users.$inferSelect;
+export type NewUser = typeof users.$inferInsert;
+export type Post = typeof posts.$inferSelect;
+export type NewPost = typeof posts.$inferInsert;
+```
+
+**Rules:**
+- Use `uuid` for primary keys, not auto-increment. Safer for distributed systems and URL exposure.
+- Always include `createdAt` and `updatedAt` timestamps with timezone.
+- Define `relations()` separately — they enable `db.query.posts.findMany({ with: { author: true } })`.
+- Export `$inferSelect` and `$inferInsert` types — use them everywhere instead of manual types.
+- Add indexes on foreign keys and columns used in WHERE/ORDER BY.
+- Use `onDelete: "cascade"` or `"set null"` — don't leave orphaned records.
+- Table definitions use the second function argument for indexes (Drizzle v0.38+ array syntax).
+
+---
+
+## Query Patterns
+
+**Prefer relational queries** for reads (they generate optimal JOINs):
+
+```ts
+// ✅ DO — relational query with nested data
+const postsWithAuthors = await db.query.posts.findMany({
+  where: (posts, { eq }) => eq(posts.published, true),
+  with: {
+    author: { columns: { id: true, name: true } },
+  },
+  orderBy: (posts, { desc }) => [desc(posts.createdAt)],
+  limit: 20,
+});
+```
+
+**Use the query builder** for complex operations (aggregates, subqueries):
+
+```ts
+// ✅ DO — query builder for aggregation
+import { eq, sql, desc } from "drizzle-orm";
+
+const authorPostCounts = await db
+  .select({
+    authorId: posts.authorId,
+    authorName: users.name,
+    postCount: sql<number>`count(*)::int`,
+  })
+  .from(posts)
+  .innerJoin(users, eq(posts.authorId, users.id))
+  .where(eq(posts.published, true))
+  .groupBy(posts.authorId, users.name)
+  .orderBy(desc(sql`count(*)`));
+```
+
+**Pagination:**
+
+```ts
+// ✅ DO — cursor-based pagination (preferred for feeds)
+export async function getPosts(cursor?: string, pageSize = 20) {
+  return db.query.posts.findMany({
+    where: cursor
+      ? (posts, { lt }) => lt(posts.createdAt, new Date(cursor))
+      : undefined,
+    orderBy: (posts, { desc }) => [desc(posts.createdAt)],
+    limit: pageSize + 1, // fetch one extra to detect "has more"
+  });
+}
+
+// ✅ ALSO OK — offset pagination for admin tables
+export async function getUsers(page = 1, pageSize = 20) {
+  const [data, [{ count }]] = await Promise.all([
+    db.query.users.findMany({
+      limit: pageSize,
+      offset: (page - 1) * pageSize,
+      orderBy: (users, { asc }) => [asc(users.name)],
+    }),
+    db.select({ count: sql<number>`count(*)::int` }).from(users),
+  ]);
+  return { data, totalPages: Math.ceil(count / pageSize) };
+}
+```
+
+**Rules:**
+- Use relational queries (`db.query.*`) for reads with relations. Use query builder (`db.select()`) for aggregates.
+- Always add `limit` to queries — never fetch unbounded result sets.
+- Use cursor-based pagination for user-facing feeds, offset pagination for admin tables.
+- Cast PostgreSQL bigint results: `count(*)::int` — otherwise you get string types.
+
+---
+
+## Zod Validation
+
+Define Zod schemas that mirror your Drizzle schema, used for both client-side and server-side validation:
+
+```ts
+// lib/validators/posts.ts
+import { z } from "zod";
+
+export const createPostSchema = z.object({
+  title: z
+    .string()
+    .min(1, "Title is required")
+    .max(255, "Title must be 255 characters or less"),
+  content: z.string().min(1, "Content is required"),
+  published: z.coerce.boolean().default(false),
+});
+
+export const updatePostSchema = createPostSchema.partial().extend({
+  id: z.string().uuid(),
+});
+
+export type CreatePostInput = z.infer<typeof createPostSchema>;
+export type UpdatePostInput = z.infer<typeof updatePostSchema>;
+```
+
+**Rules:**
+- One validation file per domain: `lib/validators/posts.ts`, `lib/validators/users.ts`.
+- Use `z.coerce.boolean()` for form data (checkbox sends "on"/"off" strings).
+- Use `.partial()` for update schemas — only changed fields are required.
+- Export the inferred types — use them in server actions and form components.
+- Validate on the server even if you validate on the client. Never trust client data.
+
+---
+
+## Server Actions
+
+```ts
+// lib/actions/posts.ts
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { db } from "@/lib/db";
+import { posts } from "@/lib/db/schema";
+import { createPostSchema } from "@/lib/validators/posts";
+import { getCurrentUser } from "@/lib/auth";
+import { eq, and } from "drizzle-orm";
+
+// Action state type — consistent across all actions
+export type ActionState = {
+  errors: Record<string, string[]>;
+  message: string;
+};
+
+export async function createPost(
+  prevState: ActionState,
+  formData: FormData
+): Promise<ActionState> {
+  // 1. Authenticate
+  const user = await getCurrentUser();
+  if (!user) {
+    redirect("/sign-in");
+  }
+
+  // 2. Validate
+  const parsed = createPostSchema.safeParse({
+    title: formData.get("title"),
+    content: formData.get("content"),
+    published: formData.get("published"),
+  });
+
+  if (!parsed.success) {
+    return {
+      errors: parsed.error.flatten().fieldErrors as Record<string, string[]>,
+      message: "Validation failed.",
+    };
+  }
+
+  // 3. Generate slug
+  const slug = parsed.data.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "");
+
+  // 4. Mutate
+  try {
+    await db.insert(posts).values({
+      ...parsed.data,
+      slug,
+      authorId: user.id,
+    });
+  } catch (error) {
+    if ((error as any)?.constraint === "posts_slug_unique") {
+      return {
+        errors: { title: ["A post with a similar title already exists."] },
+        message: "",
+      };
+    }
+    return {
+      errors: {},
+      message: "Failed to create post. Please try again.",
+    };
+  }
+
+  // 5. Revalidate and redirect
+  revalidatePath("/posts");
+  redirect(`/posts/${slug}`);
+}
+```
+
+```ts
+// ✅ DO — separate action for deletion (no form data needed)
+export async function deletePost(postId: string): Promise<ActionState> {
+  const user = await getCurrentUser();
+  if (!user) redirect("/sign-in");
+
+  const [deleted] = await db
+    .delete(posts)
+    .where(and(eq(posts.id, postId), eq(posts.authorId, user.id)))
+    .returning();
+
+  if (!deleted) {
+    return { errors: {}, message: "Post not found or unauthorized." };
+  }
+
+  revalidatePath("/posts");
+  return { errors: {}, message: "" };
+}
+```
+
+**Rules:**
+- Every server action follows: **authenticate → validate → mutate → revalidate**.
+- Always check authorization — the user owns the resource or has the right role.
+- Return structured errors matching `ActionState`, not thrown exceptions (see errors.mdc).
+- Use `revalidatePath` or `revalidateTag` after mutations — stale data is a bug.
+- `redirect()` throws internally — call it after `try/catch`, not inside.
+- Server actions are POST endpoints — they auto-protect against CSRF via Next.js.
+
+---
+
+## Caching Strategies
+
+### React `cache()` — Per-Request Deduplication
+
+```ts
+// lib/data/posts.ts
+import { cache } from "react";
+import { db } from "@/lib/db";
+
+// Deduplicated within a single server render — call this in multiple
+// server components on the same page and it only executes once.
+export const getPublishedPosts = cache(async () => {
+  return db.query.posts.findMany({
+    where: (posts, { eq }) => eq(posts.published, true),
+    orderBy: (posts, { desc }) => [desc(posts.createdAt)],
+  });
+});
+```
+
+### `unstable_cache` — Cross-Request Caching
+
+```ts
+// lib/data/posts.ts
+import { unstable_cache } from "next/cache";
+import { db } from "@/lib/db";
+
+export const getCachedPosts = unstable_cache(
+  async () => {
+    return db.query.posts.findMany({
+      where: (posts, { eq }) => eq(posts.published, true),
+      orderBy: (posts, { desc }) => [desc(posts.createdAt)],
+    });
+  },
+  ["published-posts"],   // cache key parts
+  {
+    revalidate: 60,       // seconds — or false for indefinite
+    tags: ["posts"],      // for on-demand revalidation via revalidateTag("posts")
+  }
+);
+```
+
+**Rules:**
+- Use React `cache()` to deduplicate database calls within a single page render.
+- Use `unstable_cache` for data that is expensive to compute and safe to serve stale.
+- Always set `tags` on `unstable_cache` so you can `revalidateTag()` after mutations.
+- Don't cache user-specific data with `unstable_cache` unless the cache key includes the user ID.
+- For ISR, use `export const revalidate = 60` at the page/layout level instead of `unstable_cache`.
+
+---
+
+## Transactions
+
+```ts
+// ✅ DO — transaction for multi-table mutations
+export async function createTeamWithOwner(teamName: string, userId: string) {
+  return db.transaction(async (tx) => {
+    const [team] = await tx
+      .insert(teams)
+      .values({ name: teamName })
+      .returning();
+
+    await tx.insert(teamMembers).values({
+      teamId: team.id,
+      userId,
+      role: "owner",
+    });
+
+    return team;
+  });
+}
+```
+
+**Rules:**
+- Use `db.transaction()` when a mutation touches multiple tables that must succeed or fail together.
+- Pass `tx` (not `db`) to all queries inside the transaction.
+- Keep transactions short — don't put slow operations (API calls, file uploads) inside.
+- Drizzle automatically rolls back on thrown errors.
+
+---
+
+## Migrations
+
+```bash
+# Generate a migration from schema changes
+npx drizzle-kit generate
+
+# Apply migrations
+npx drizzle-kit migrate
+
+# Open Drizzle Studio for visual inspection
+npx drizzle-kit studio
+```
+
+```ts
+// drizzle.config.ts
+import { defineConfig } from "drizzle-kit";
+
+export default defineConfig({
+  schema: "./lib/db/schema.ts",
+  out: "./lib/db/migrations",
+  dialect: "postgresql",
+  dbCredentials: {
+    url: process.env.DATABASE_URL!,
+  },
+});
+```
+
+**Rules:**
+- Never use `drizzle-kit push` in production — it applies schema changes without migration files.
+- `push` is fine for rapid prototyping in development.
+- Commit migration files to version control. They are your schema changelog.
+- Review generated SQL before applying — Drizzle generates it, you own it.
+- Run migrations in CI before deployment, not at application startup.

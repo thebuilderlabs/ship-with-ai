@@ -1,0 +1,521 @@
+---
+description: "Error boundaries, crash reporting, network error handling, offline support patterns"
+globs: **/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Errors — Boundaries, Crash Reporting & Offline Support
+
+You are building error handling for an Expo SDK 52+ app. Every feature must handle loading, error, empty, and offline states. Never let an unhandled error crash the app silently.
+
+## Error Boundary Architecture
+
+Place error boundaries at strategic layout levels: root, per-tab, and per-feature.
+
+```
+RootLayout
+  └─ RootErrorBoundary (catches fatal errors, offers restart)
+      └─ (tabs)/_layout
+          ├─ TabErrorBoundary (per-tab, doesn't take down sibling tabs)
+          │   └─ HomeScreen
+          │       └─ FeatureErrorBoundary (per-widget, localizes failures)
+          └─ TabErrorBoundary
+              └─ ProfileScreen
+```
+
+### DO: Create a reusable error boundary component
+
+```tsx
+// src/components/ErrorBoundary.tsx
+import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { View, Text, Pressable, StyleSheet } from 'react-native';
+import * as Sentry from '@sentry/react-native';
+
+interface Props {
+  children: ReactNode;
+  fallback?: ReactNode;
+  onError?: (error: Error, errorInfo: ErrorInfo) => void;
+  level?: 'screen' | 'widget';
+}
+
+interface State {
+  hasError: boolean;
+  error: Error | null;
+}
+
+export class ErrorBoundary extends Component<Props, State> {
+  state: State = { hasError: false, error: null };
+
+  static getDerivedStateFromError(error: Error): State {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    Sentry.captureException(error, {
+      contexts: {
+        react: { componentStack: errorInfo.componentStack },
+      },
+    });
+    this.props.onError?.(error, errorInfo);
+  }
+
+  resetError = () => {
+    this.setState({ hasError: false, error: null });
+  };
+
+  render() {
+    if (this.state.hasError) {
+      if (this.props.fallback) return this.props.fallback;
+
+      return this.props.level === 'widget' ? (
+        <WidgetErrorFallback onRetry={this.resetError} />
+      ) : (
+        <ScreenErrorFallback
+          error={this.state.error}
+          onRetry={this.resetError}
+        />
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
+function ScreenErrorFallback({
+  error,
+  onRetry,
+}: {
+  error: Error | null;
+  onRetry: () => void;
+}) {
+  return (
+    <View style={styles.screenFallback}>
+      <Text style={styles.emoji}>😵</Text>
+      <Text style={styles.title}>Something went wrong</Text>
+      <Text style={styles.message}>
+        {error?.message || 'An unexpected error occurred'}
+      </Text>
+      <Pressable style={styles.retryButton} onPress={onRetry}>
+        <Text style={styles.retryText}>Try Again</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function WidgetErrorFallback({ onRetry }: { onRetry: () => void }) {
+  return (
+    <Pressable style={styles.widgetFallback} onPress={onRetry}>
+      <Text style={styles.widgetErrorText}>Failed to load · Tap to retry</Text>
+    </Pressable>
+  );
+}
+```
+
+### DO: Place error boundaries in layouts
+
+```tsx
+// app/(tabs)/_layout.tsx
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+
+export default function TabsLayout() {
+  return (
+    <Tabs>
+      <Tabs.Screen
+        name="index"
+        options={{
+          title: 'Home',
+        }}
+      />
+    </Tabs>
+  );
+}
+
+// Wrap each tab screen in the route file or in the screen component itself
+// app/(tabs)/index.tsx
+export default function HomeRoute() {
+  return (
+    <ErrorBoundary level="screen">
+      <HomeScreen />
+    </ErrorBoundary>
+  );
+}
+```
+
+### DO: Use granular widget-level boundaries for non-critical sections
+
+```tsx
+function HomeScreen() {
+  return (
+    <ScrollView>
+      {/* Critical — screen-level boundary catches this */}
+      <WelcomeBanner />
+
+      {/* Non-critical — own boundary so it doesn't take down the page */}
+      <ErrorBoundary level="widget">
+        <RecommendedPosts />
+      </ErrorBoundary>
+
+      <ErrorBoundary level="widget">
+        <TrendingTopics />
+      </ErrorBoundary>
+    </ScrollView>
+  );
+}
+```
+
+## API Error Handling
+
+### DO: Create typed API errors with user-friendly messages
+
+```tsx
+// src/lib/api/errors.ts
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public data: unknown,
+    message?: string,
+  ) {
+    super(message ?? `Request failed with status ${status}`);
+    this.name = 'ApiError';
+  }
+
+  get isNotFound() {
+    return this.status === 404;
+  }
+  get isUnauthorized() {
+    return this.status === 401;
+  }
+  get isRateLimited() {
+    return this.status === 429;
+  }
+  get isServerError() {
+    return this.status >= 500;
+  }
+
+  get userMessage(): string {
+    if (this.isNotFound) return 'The item you're looking for doesn't exist';
+    if (this.isRateLimited) return 'Too many requests. Please wait a moment';
+    if (this.isServerError) return 'Server error. Please try again later';
+    if (typeof this.data === 'object' && this.data && 'message' in this.data) {
+      return (this.data as { message: string }).message;
+    }
+    return 'Something went wrong';
+  }
+}
+
+export class NetworkError extends Error {
+  constructor() {
+    super('No network connection');
+    this.name = 'NetworkError';
+  }
+}
+```
+
+### DO: Handle errors in TanStack Query with user feedback
+
+```tsx
+import { useQuery } from '@tanstack/react-query';
+import { ApiError } from '@/lib/api/errors';
+
+function PostDetail({ postId }: { postId: string }) {
+  const { data, error, isLoading, refetch } = usePost(postId);
+
+  if (isLoading) return <PostSkeleton />;
+
+  if (error) {
+    if (error instanceof ApiError && error.isNotFound) {
+      return <EmptyState icon="📝" message="This post has been removed" />;
+    }
+
+    return (
+      <ErrorCard
+        message={error instanceof ApiError ? error.userMessage : 'Failed to load post'}
+        onRetry={refetch}
+      />
+    );
+  }
+
+  if (!data) return <EmptyState message="Post not found" />;
+
+  return <PostContent post={data} />;
+}
+```
+
+### DO: Configure a global query error handler for auth errors
+
+```tsx
+// src/lib/queryClient.ts
+import { QueryClient, QueryCache, MutationCache } from '@tanstack/react-query';
+import { ApiError } from '@/lib/api/errors';
+import { router } from 'expo-router';
+
+export const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (error) => {
+      if (error instanceof ApiError && error.isUnauthorized) {
+        // Global auth error — redirect to login
+        storage.clearAuth();
+        router.replace('/(auth)/sign-in');
+      }
+    },
+  }),
+  mutationCache: new MutationCache({
+    onError: (error) => {
+      if (error instanceof ApiError && error.isUnauthorized) {
+        storage.clearAuth();
+        router.replace('/(auth)/sign-in');
+      }
+    },
+  }),
+});
+```
+
+## Network Status & Offline Support
+
+### DO: Monitor network state with `@react-native-community/netinfo`
+
+```tsx
+// src/hooks/useNetworkStatus.ts
+import NetInfo from '@react-native-community/netinfo';
+import { useEffect } from 'react';
+import { onlineManager } from '@tanstack/react-query';
+
+// Tell TanStack Query about network status
+export function useOnlineManager() {
+  useEffect(() => {
+    return NetInfo.addEventListener((state) => {
+      const isOnline = state.isConnected != null &&
+                       state.isConnected &&
+                       Boolean(state.isInternetReachable);
+      onlineManager.setOnline(isOnline);
+    });
+  }, []);
+}
+```
+
+### DO: Show an offline banner
+
+```tsx
+// src/components/OfflineBanner.tsx
+import { useNetInfo } from '@react-native-community/netinfo';
+import Animated, { FadeInDown, FadeOutUp } from 'react-native-reanimated';
+
+export function OfflineBanner() {
+  const netInfo = useNetInfo();
+  const isOffline = netInfo.isConnected === false;
+
+  if (!isOffline) return null;
+
+  return (
+    <Animated.View
+      entering={FadeInDown.duration(300)}
+      exiting={FadeOutUp.duration(200)}
+      style={styles.banner}
+    >
+      <Text style={styles.bannerText}>You're offline · Changes will sync when reconnected</Text>
+    </Animated.View>
+  );
+}
+
+// Place in root layout
+export default function RootLayout() {
+  useOnlineManager();
+
+  return (
+    <>
+      <OfflineBanner />
+      <Stack />
+    </>
+  );
+}
+```
+
+### DO: Design for offline-first with stale data
+
+```tsx
+export function usePost(id: string) {
+  return useQuery({
+    queryKey: postKeys.detail(id),
+    queryFn: () => api.get<Post>(`/posts/${id}`),
+    staleTime: 1000 * 60 * 10,       // Show cached data for 10 min
+    gcTime: 1000 * 60 * 60 * 24,     // Keep in cache for 24 hours
+    // When offline, TanStack Query will serve stale data from cache
+    // and retry the fetch when online
+  });
+}
+```
+
+## Crash Reporting with Sentry
+
+### DO: Initialize Sentry in the root layout
+
+```tsx
+// app/_layout.tsx
+import * as Sentry from '@sentry/react-native';
+
+Sentry.init({
+  dsn: process.env.EXPO_PUBLIC_SENTRY_DSN,
+  tracesSampleRate: 0.2,
+  enableAutoSessionTracking: true,
+  attachStacktrace: true,
+  environment: __DEV__ ? 'development' : 'production',
+  beforeSend(event) {
+    // Scrub PII from error reports
+    if (event.user) {
+      delete event.user.email;
+      delete event.user.ip_address;
+    }
+    return event;
+  },
+});
+
+// Wrap the root layout
+export default Sentry.wrap(function RootLayout() {
+  // ...
+});
+```
+
+### DO: Add context to errors
+
+```tsx
+// Set user context on login
+Sentry.setUser({ id: user.id });
+
+// Add breadcrumbs for important actions
+Sentry.addBreadcrumb({
+  category: 'navigation',
+  message: `Navigated to ${routeName}`,
+  level: 'info',
+});
+
+// Capture handled errors with context
+try {
+  await processPayment(orderId);
+} catch (error) {
+  Sentry.captureException(error, {
+    tags: { feature: 'payments', orderId },
+    extra: { amount, currency },
+  });
+  // Show user-friendly error
+  Alert.alert('Payment Failed', 'Please try again or use a different method.');
+}
+```
+
+## Toast / Snackbar for Non-Fatal Errors
+
+### DO: Use a toast system for transient errors (e.g., `burnt` or `sonner-native`)
+
+```tsx
+// src/lib/toast.ts
+import { toast } from 'burnt';
+
+export function showErrorToast(message: string) {
+  toast({
+    title: message,
+    preset: 'error',
+    haptic: 'error',
+    duration: 4,
+  });
+}
+
+export function showSuccessToast(message: string) {
+  toast({
+    title: message,
+    preset: 'done',
+    haptic: 'success',
+    duration: 2,
+  });
+}
+
+// Usage in mutations
+const { mutate } = useMutation({
+  mutationFn: updateProfile,
+  onSuccess: () => showSuccessToast('Profile updated'),
+  onError: (error) => {
+    showErrorToast(error instanceof ApiError ? error.userMessage : 'Update failed');
+  },
+});
+```
+
+### DON'T: Use `Alert.alert` for every error
+
+```tsx
+// ❌ Blocks the UI, bad UX for non-critical errors
+Alert.alert('Error', 'Failed to load recommendations');
+```
+
+## Four States Pattern
+
+Every data-driven component must handle all four states: loading, error, empty, and success.
+
+### DO: Handle all four states explicitly
+
+```tsx
+function PostList() {
+  const { data: posts, isLoading, error, refetch } = usePosts();
+
+  // 1. Loading
+  if (isLoading) return <PostListSkeleton />;
+
+  // 2. Error
+  if (error) return <ErrorCard message="Couldn't load posts" onRetry={refetch} />;
+
+  // 3. Empty
+  if (!posts?.length) {
+    return (
+      <EmptyState
+        icon="📝"
+        title="No posts yet"
+        subtitle="Create your first post to get started"
+        action={{ label: 'Create Post', onPress: () => router.push('/create') }}
+      />
+    );
+  }
+
+  // 4. Success
+  return (
+    <FlashList
+      data={posts}
+      renderItem={({ item }) => <PostCard post={item} />}
+      estimatedItemSize={120}
+    />
+  );
+}
+```
+
+### DON'T: Only handle the happy path
+
+```tsx
+// ❌ Crashes or shows blank screen on error/empty
+function PostList() {
+  const { data: posts } = usePosts();
+  return (
+    <FlashList
+      data={posts}
+      renderItem={({ item }) => <PostCard post={item} />}
+    />
+  );
+}
+```
+
+## Global Unhandled Promise Rejection Tracking
+
+### DO: Track unhandled promise rejections in development
+
+```tsx
+// jest.setup.ts or app entry
+if (__DEV__) {
+  const originalHandler = ErrorUtils.getGlobalHandler();
+  ErrorUtils.setGlobalHandler((error, isFatal) => {
+    console.error(`[Global Error] ${isFatal ? 'FATAL' : 'Non-fatal'}:`, error);
+    originalHandler(error, isFatal);
+  });
+}
+```
+
+## Cross-References
+
+- See `data.mdc` for TanStack Query error handling in mutations and queries
+- See `security.mdc` for auth token expiry error handling
+- See `testing.mdc` for testing error states
+- See `components.mdc` for ErrorCard and EmptyState component patterns

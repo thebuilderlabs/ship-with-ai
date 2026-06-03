@@ -1,0 +1,380 @@
+---
+description: "Expo Router file-based routing, layout patterns, screen organization, navigation state, deep linking"
+globs: app/**/*.{tsx,ts}
+alwaysApply: false
+---
+
+# Architecture — Expo Router & App Structure
+
+You are working in an Expo SDK 52+ project using Expo Router v4 with file-based routing, React Native 0.76+, and React 19.
+
+## Project Structure
+
+Organize the project into clear domains. Keep the `app/` directory thin — screens delegate to feature modules.
+
+```
+├── app/                    # Routes only — thin screen shells
+│   ├── _layout.tsx         # Root layout (providers, fonts, splash)
+│   ├── (auth)/             # Auth route group (unprotected)
+│   │   ├── _layout.tsx
+│   │   ├── sign-in.tsx
+│   │   └── sign-up.tsx
+│   ├── (tabs)/             # Main tab group (protected)
+│   │   ├── _layout.tsx
+│   │   ├── index.tsx       # Home tab
+│   │   ├── search.tsx
+│   │   └── profile.tsx
+│   └── (modals)/           # Modal group
+│       ├── _layout.tsx
+│       └── settings.tsx
+├── src/
+│   ├── features/           # Domain-grouped business logic + UI
+│   │   ├── auth/
+│   │   │   ├── components/
+│   │   │   ├── hooks/
+│   │   │   ├── api.ts
+│   │   │   └── store.ts
+│   │   └── profile/
+│   ├── components/         # Shared UI primitives
+│   ├── hooks/              # Shared hooks
+│   ├── lib/                # Utilities, API client, constants
+│   └── types/              # Shared TypeScript types
+```
+
+### DO: Keep route files as thin shells
+
+```tsx
+// app/(tabs)/profile.tsx
+import { ProfileScreen } from '@/features/profile/screens/ProfileScreen';
+
+export default function ProfileRoute() {
+  return <ProfileScreen />;
+}
+```
+
+### DON'T: Put business logic directly in route files
+
+```tsx
+// ❌ app/(tabs)/profile.tsx
+import { View, Text } from 'react-native';
+import { useQuery } from '@tanstack/react-query';
+import { fetchProfile } from '@/lib/api';
+
+export default function ProfileRoute() {
+  const { data, isLoading } = useQuery({ queryKey: ['profile'], queryFn: fetchProfile });
+  // ❌ Hundreds of lines of UI + logic in the route file
+  return (
+    <View>
+      <Text>{data?.name}</Text>
+      {/* ... 200 more lines ... */}
+    </View>
+  );
+}
+```
+
+## Root Layout
+
+The root `_layout.tsx` is the app's entry point. Load fonts, configure providers, and manage the splash screen here.
+
+### DO: Structure root layout with proper provider ordering
+
+```tsx
+// app/_layout.tsx
+import { useEffect } from 'react';
+import { Stack } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import * as SplashScreen from 'expo-splash-screen';
+import { useFonts } from 'expo-font';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { ThemeProvider } from '@/lib/theme';
+import { AuthProvider } from '@/features/auth/AuthProvider';
+import { queryClient } from '@/lib/queryClient';
+
+SplashScreen.preventAutoHideAsync();
+
+export default function RootLayout() {
+  const [fontsLoaded, fontError] = useFonts({
+    'Inter-Regular': require('@/assets/fonts/Inter-Regular.ttf'),
+    'Inter-Bold': require('@/assets/fonts/Inter-Bold.ttf'),
+  });
+
+  useEffect(() => {
+    if (fontsLoaded || fontError) {
+      SplashScreen.hideAsync();
+    }
+  }, [fontsLoaded, fontError]);
+
+  if (!fontsLoaded && !fontError) return null;
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <AuthProvider>
+          <StatusBar style="auto" />
+          <Stack screenOptions={{ headerShown: false }}>
+            <Stack.Screen name="(auth)" />
+            <Stack.Screen name="(tabs)" />
+            <Stack.Screen
+              name="(modals)"
+              options={{ presentation: 'modal' }}
+            />
+          </Stack>
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
+  );
+}
+```
+
+## Route Groups
+
+Use parenthesized route groups `(groupName)` for logical grouping without affecting the URL path.
+
+### DO: Use route groups for auth-gating
+
+```tsx
+// app/(auth)/_layout.tsx
+import { Redirect, Stack } from 'expo-router';
+import { useAuth } from '@/features/auth/hooks/useAuth';
+
+export default function AuthLayout() {
+  const { isAuthenticated } = useAuth();
+
+  if (isAuthenticated) {
+    return <Redirect href="/(tabs)" />;
+  }
+
+  return <Stack screenOptions={{ headerShown: false }} />;
+}
+
+// app/(tabs)/_layout.tsx
+import { Redirect, Tabs } from 'expo-router';
+import { useAuth } from '@/features/auth/hooks/useAuth';
+import { TabBarIcon } from '@/components/TabBarIcon';
+
+export default function TabsLayout() {
+  const { isAuthenticated } = useAuth();
+
+  if (!isAuthenticated) {
+    return <Redirect href="/(auth)/sign-in" />;
+  }
+
+  return (
+    <Tabs
+      screenOptions={{
+        tabBarActiveTintColor: '#0066FF',
+        headerShown: false,
+      }}
+    >
+      <Tabs.Screen
+        name="index"
+        options={{
+          title: 'Home',
+          tabBarIcon: ({ color, size }) => (
+            <TabBarIcon name="home" color={color} size={size} />
+          ),
+        }}
+      />
+    </Tabs>
+  );
+}
+```
+
+## Typed Navigation
+
+Expo Router v4 supports typed routes. Always use the typed `href` prop.
+
+### DO: Use typed route paths with `router` and `Link`
+
+```tsx
+import { Link, useRouter } from 'expo-router';
+
+// Declarative navigation
+<Link href="/(tabs)/profile" asChild>
+  <Pressable>
+    <Text>View Profile</Text>
+  </Pressable>
+</Link>
+
+// Imperative navigation
+const router = useRouter();
+router.push('/(tabs)/search');
+router.replace('/(auth)/sign-in');
+router.back();
+```
+
+### DO: Use typed route parameters with `useLocalSearchParams`
+
+```tsx
+// app/post/[id].tsx
+import { useLocalSearchParams } from 'expo-router';
+
+type PostParams = {
+  id: string;
+};
+
+export default function PostRoute() {
+  const { id } = useLocalSearchParams<PostParams>();
+  return <PostScreen postId={id} />;
+}
+```
+
+### DON'T: Use untyped params or pass complex objects via params
+
+```tsx
+// ❌ Passing objects — params must be serializable strings
+router.push({
+  pathname: '/post/[id]',
+  params: { id: '123', postData: JSON.stringify(bigObject) },
+});
+
+// ✅ Pass only the ID, fetch data in the target screen
+router.push({ pathname: '/post/[id]', params: { id: '123' } });
+```
+
+## Dynamic Routes
+
+### DO: Use catch-all and optional segments correctly
+
+```
+app/
+  post/[id].tsx          → /post/123
+  blog/[...slug].tsx     → /blog/2024/my-post (catch-all)
+  settings/[[tab]].tsx   → /settings or /settings/notifications (optional)
+```
+
+```tsx
+// app/blog/[...slug].tsx
+import { useLocalSearchParams } from 'expo-router';
+
+export default function BlogRoute() {
+  const { slug } = useLocalSearchParams<{ slug: string[] }>();
+  // slug = ['2024', 'my-post'] for /blog/2024/my-post
+  return <BlogScreen segments={slug} />;
+}
+```
+
+## Modal Patterns
+
+### DO: Present modals via route groups with `presentation: 'modal'`
+
+```tsx
+// app/(modals)/_layout.tsx
+import { Stack } from 'expo-router';
+
+export default function ModalLayout() {
+  return (
+    <Stack
+      screenOptions={{
+        presentation: 'modal',
+        headerShown: true,
+        gestureEnabled: true,
+      }}
+    />
+  );
+}
+
+// Trigger modal from anywhere
+import { useRouter } from 'expo-router';
+const router = useRouter();
+router.push('/(modals)/settings');
+```
+
+## Deep Linking
+
+Expo Router handles deep linking automatically via the file structure. Configure your scheme in `app.json`.
+
+### DO: Configure universal links and scheme
+
+```json
+// app.json
+{
+  "expo": {
+    "scheme": "myapp",
+    "plugins": [
+      [
+        "expo-router",
+        {
+          "origin": "https://myapp.com"
+        }
+      ]
+    ]
+  }
+}
+```
+
+### DO: Handle incoming deep links with proper loading states
+
+```tsx
+// app/invite/[code].tsx
+import { useLocalSearchParams, Redirect } from 'expo-router';
+import { useAcceptInvite } from '@/features/invites/hooks/useAcceptInvite';
+
+export default function InviteRoute() {
+  const { code } = useLocalSearchParams<{ code: string }>();
+  const { mutate, isPending, isSuccess } = useAcceptInvite();
+
+  useEffect(() => {
+    if (code) mutate({ code });
+  }, [code]);
+
+  if (isSuccess) return <Redirect href="/(tabs)" />;
+  if (isPending) return <LoadingScreen message="Accepting invite…" />;
+  return <ErrorScreen />;
+}
+```
+
+## API Routes (Expo API Routes — SDK 52+)
+
+Use `app/api/` directory for server-side API routes when using Expo with server output.
+
+### DO: Use API routes for server-side logic
+
+```tsx
+// app/api/health+api.ts
+export function GET() {
+  return Response.json({ status: 'ok', timestamp: Date.now() });
+}
+
+// app/api/posts/[id]+api.ts
+import type { ExpoRequest } from 'expo-router/server';
+
+export async function GET(request: ExpoRequest, { id }: { id: string }) {
+  const post = await db.posts.findUnique({ where: { id } });
+  if (!post) return new Response('Not found', { status: 404 });
+  return Response.json(post);
+}
+```
+
+## Path Aliases
+
+Always configure and use `@/` alias for imports from `src/`.
+
+```json
+// tsconfig.json
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  }
+}
+```
+
+### DON'T: Use deep relative imports
+
+```tsx
+// ❌
+import { Button } from '../../../../components/Button';
+
+// ✅
+import { Button } from '@/components/Button';
+```
+
+## Cross-References
+
+- See `components.mdc` for shared UI component patterns
+- See `data.mdc` for data fetching patterns used in screens
+- See `errors.mdc` for error boundary placement in layouts
+- See `security.mdc` for auth flow integration with routing

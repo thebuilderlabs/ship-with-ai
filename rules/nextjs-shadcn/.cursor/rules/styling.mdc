@@ -1,0 +1,351 @@
+---
+description: "Tailwind CSS v4 styling: CSS-first config, design tokens, cn() utility, responsive patterns, dark mode, no arbitrary values"
+globs: "**/*.{tsx,css}, src/**/*.{tsx,css}"
+alwaysApply: false
+---
+
+# Styling — Tailwind CSS v4
+
+## Tailwind v4 Is CSS-First
+
+There is no `tailwind.config.js`. Configuration lives in CSS using `@theme`.
+
+```css
+/* app/globals.css */
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-brand-50: oklch(0.97 0.01 250);
+  --color-brand-500: oklch(0.55 0.2 250);
+  --color-brand-900: oklch(0.25 0.1 250);
+
+  --breakpoint-xs: 30rem;
+
+  --animate-slide-in: slide-in 0.2s ease-out;
+}
+
+@keyframes slide-in {
+  from { transform: translateY(4px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+```
+
+```css
+/* ❌ DON'T — creating a tailwind.config.js / tailwind.config.ts */
+/* These files are ignored by Tailwind v4 */
+```
+
+**Rules:**
+- Define all custom theme values inside `@theme {}` in your CSS.
+- Use `@import "tailwindcss"` — not `@tailwind base; @tailwind components; @tailwind utilities;` (v3 syntax).
+- Custom colors, fonts, breakpoints, animations — everything goes in `@theme`.
+- Use OKLCH or HSL for custom colors, not hex. OKLCH is preferred for perceptual uniformity.
+
+---
+
+## shadcn/ui Color System
+
+shadcn/ui uses CSS custom properties for theming. These are defined **outside** `@theme` because they
+change per theme (light/dark):
+
+```css
+/* app/globals.css */
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-destructive: hsl(var(--destructive));
+  --color-border: hsl(var(--border));
+  --color-ring: hsl(var(--ring));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+}
+
+:root {
+  --background: 0 0% 100%;
+  --foreground: 240 10% 3.9%;
+  --primary: 240 5.9% 10%;
+  --primary-foreground: 0 0% 98%;
+  /* ... rest of light theme tokens */
+  --radius: 0.5rem;
+}
+
+.dark {
+  --background: 240 10% 3.9%;
+  --foreground: 0 0% 98%;
+  --primary: 0 0% 98%;
+  --primary-foreground: 240 5.9% 10%;
+  /* ... rest of dark theme tokens */
+}
+```
+
+**Rules:**
+- Use `@theme inline` for shadcn tokens that reference CSS variables — `inline` prevents Tailwind from generating duplicate custom properties.
+- Always use semantic token names (`text-muted-foreground`) not raw colors (`text-gray-500`).
+- When adding a new semantic color, add it to both `:root` and `.dark`.
+- See the latest shadcn/ui docs for the current token set — it updates occasionally.
+
+---
+
+## The cn() Utility
+
+```ts
+// lib/utils.ts
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+```
+
+Use `cn()` for conditional classes and component variants. It ensures Tailwind class conflicts resolve correctly.
+
+```tsx
+// ✅ DO — cn() for conditional + merge
+<div className={cn(
+  "rounded-md border p-4",
+  isActive && "border-primary bg-primary/10",
+  className // always spread consumer className last
+)} />
+```
+
+```tsx
+// ❌ DON'T — string interpolation (doesn't resolve conflicts)
+<div className={`rounded-md border p-4 ${isActive ? "border-primary" : ""} ${className}`} />
+```
+
+**Rules:**
+- Always use `cn()` when combining classes conditionally.
+- Consumer `className` goes **last** in `cn()` so it can override defaults.
+- Don't use `cn()` for static class strings — `className="flex items-center gap-2"` is fine as-is.
+
+---
+
+## No Arbitrary Values
+
+Arbitrary values (`w-[327px]`, `bg-[#1a1a2e]`, `text-[13px]`) break design consistency and are unmaintainable.
+
+```tsx
+// ❌ DON'T
+<div className="w-[327px] text-[13px] bg-[#1a1a2e] mt-[7px]" />
+
+// ✅ DO — use Tailwind's scale or define tokens
+<div className="w-80 text-sm bg-background mt-2" />
+```
+
+**If Tailwind's default scale doesn't have the exact value you need:**
+
+```css
+/* Define it in @theme */
+@theme {
+  --width-sidebar: 18rem;
+  --text-detail: 0.8125rem;
+}
+```
+
+```tsx
+<aside className="w-sidebar" />
+<span className="text-detail" />
+```
+
+**Exceptions (allowed arbitrary values):**
+- Grid templates for complex layouts: `grid-cols-[200px_1fr_200px]`
+- One-off calc: `h-[calc(100dvh-4rem)]` — but prefer a CSS variable if used more than once.
+
+**Rule:** If you use the same arbitrary value twice, it MUST become a theme token.
+
+---
+
+## Responsive Design
+
+Use mobile-first breakpoints. Tailwind v4 default breakpoints: `sm:640px`, `md:768px`, `lg:1024px`, `xl:1280px`, `2xl:1536px`.
+
+```tsx
+// ✅ DO — mobile-first, stack → side-by-side
+<div className="flex flex-col gap-4 md:flex-row md:gap-6">
+  <aside className="w-full md:w-64 shrink-0">
+    <Navigation />
+  </aside>
+  <main className="flex-1 min-w-0">
+    {children}
+  </main>
+</div>
+```
+
+```tsx
+// ❌ DON'T — desktop-first with overrides going down
+<div className="flex flex-row gap-6 sm:flex-col sm:gap-4">
+```
+
+**Pattern — responsive grid:**
+
+```tsx
+<div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+  {items.map(item => <Card key={item.id} {...item} />)}
+</div>
+```
+
+**Pattern — responsive typography:**
+
+```tsx
+<h1 className="text-2xl font-bold tracking-tight sm:text-3xl lg:text-4xl">
+  Dashboard
+</h1>
+```
+
+**Rules:**
+- Build for the smallest screen first, then add breakpoint modifiers for larger screens.
+- Use `min-w-0` on flex children that contain text to prevent overflow.
+- Use `dvh` (dynamic viewport height) not `vh` for mobile: `h-dvh` or `min-h-dvh`.
+- Test at 320px width minimum.
+
+---
+
+## Dark Mode
+
+shadcn/ui uses `class`-based dark mode via `next-themes`. The `ThemeProvider` (see architecture.mdc) adds `.dark` to `<html>`.
+
+```tsx
+// ✅ DO — use semantic tokens, dark mode is automatic
+<div className="bg-background text-foreground border-border" />
+<p className="text-muted-foreground" />
+<Badge className="bg-primary text-primary-foreground" />
+```
+
+```tsx
+// ❌ DON'T — manual dark mode overrides (fragile, inconsistent)
+<div className="bg-white text-black dark:bg-gray-900 dark:text-white" />
+```
+
+**When you DO need explicit dark-mode overrides** (rare — e.g., colored status indicators):
+
+```tsx
+// ✅ OK — intentional override for specific design
+<span className="text-emerald-700 dark:text-emerald-400">Active</span>
+```
+
+**Rules:**
+- Use shadcn's semantic tokens for 95% of styling. They handle dark mode automatically.
+- Explicit `dark:` modifiers are for intentional design choices, not routine styling.
+- Test both themes. Use the shadcn theme toggle component.
+- Images and illustrations should also work in dark mode — use `dark:invert` for simple icons or provide alternate assets.
+
+---
+
+## Spacing and Layout Patterns
+
+Prefer Tailwind's spacing utilities over custom margin/padding. Use consistent gaps.
+
+```tsx
+// ✅ DO — page layout with consistent spacing
+<div className="container mx-auto px-4 py-6 md:px-6 lg:px-8">
+  <div className="flex flex-col gap-6">
+    <header className="flex items-center justify-between">
+      <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
+      <Button>Save</Button>
+    </header>
+    <Separator />
+    <div className="grid gap-6 md:grid-cols-[250px_1fr]">
+      <SideNav />
+      <main>{children}</main>
+    </div>
+  </div>
+</div>
+```
+
+**Rules:**
+- Use `gap` on flex/grid containers instead of margins on children.
+- Use `space-y-*` only for stacked text/form elements, not layout sections.
+- Stick to the spacing scale: 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24. Avoid 5, 7, 9, 11.
+- Use `container` for max-width content areas, not arbitrary `max-w-[1200px]`.
+
+---
+
+## Animation
+
+Use Tailwind's built-in animations and transitions. shadcn/ui components already include appropriate animations.
+
+```tsx
+// ✅ DO — transitions for interactive states
+<Button className="transition-colors duration-150" />
+
+// ✅ DO — entrance animation using Tailwind
+<div className="animate-in fade-in slide-in-from-bottom-4 duration-300" />
+```
+
+```tsx
+// ❌ DON'T — CSS-in-JS style objects for animation
+<div style={{ animation: "fadeIn 0.3s ease-in-out" }} />
+```
+
+**For complex animations**, define in `@theme`:
+
+```css
+@theme {
+  --animate-accordion-down: accordion-down 0.2s ease-out;
+  --animate-accordion-up: accordion-up 0.2s ease-out;
+}
+
+@keyframes accordion-down {
+  from { height: 0; }
+  to { height: var(--radix-accordion-content-height); }
+}
+
+@keyframes accordion-up {
+  from { height: var(--radix-accordion-content-height); }
+  to { height: 0; }
+}
+```
+
+**Rules:**
+- Respect `prefers-reduced-motion`. Use `motion-safe:` prefix for non-essential animations.
+- Keep durations under 300ms for UI interactions. 150–200ms feels snappy.
+- Don't animate layout properties (`width`, `height`) — use `transform` and `opacity`.
+- shadcn/ui's Radix-based components already handle enter/exit animations.
+
+---
+
+## Typography
+
+```tsx
+// ✅ DO — typographic hierarchy with Tailwind
+<h1 className="scroll-m-20 text-3xl font-bold tracking-tight lg:text-4xl">
+  Heading 1
+</h1>
+<h2 className="scroll-m-20 text-2xl font-semibold tracking-tight">
+  Heading 2
+</h2>
+<p className="leading-7 [&:not(:first-child)]:mt-6">
+  Body text with comfortable line height.
+</p>
+<p className="text-sm text-muted-foreground">
+  Secondary/helper text.
+</p>
+<code className="rounded bg-muted px-1.5 py-0.5 font-mono text-sm">
+  inline code
+</code>
+```
+
+**Rules:**
+- Use `tracking-tight` on headings `text-xl` and above.
+- Use `text-muted-foreground` for secondary text, not `text-gray-500`.
+- Use `leading-7` (1.75rem) for body text blocks, `leading-relaxed` for long-form.
+- `scroll-m-20` on headings prevents anchor links from hiding behind sticky headers.
