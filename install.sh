@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ship with AI — Quick Install
-# Usage: curl -fsSL https://raw.githubusercontent.com/TODO/ship-with-ai/main/install.sh | bash -s -- <stack> [tool]
+# Usage: curl -fsSL https://raw.githubusercontent.com/thebuilderlabs/ship-with-ai/main/install.sh | bash -s -- <stack> [tool]
 #
 # Examples:
 #   curl -fsSL .../install.sh | bash -s -- nextjs
@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-REPO="https://raw.githubusercontent.com/TODO/ship-with-ai/main/rules"
+REPO="https://raw.githubusercontent.com/thebuilderlabs/ship-with-ai/main/rules"
 STACKS=("nextjs-shadcn" "python-fastapi" "react-native")
 
 stack="${1:-}"
@@ -98,6 +98,6 @@ echo ""
 echo "Next steps:"
 echo "  1. Open your project in your AI coding tool"
 echo "  2. Start coding — the rules are automatically active"
-echo "  3. Star the repo if it helps: https://github.com/TODO/ship-with-ai"
+echo "  3. Star the repo if it helps: https://github.com/thebuilderlabs/ship-with-ai"
 echo ""
-echo "Want the full methodology guide? https://gumroad.com/l/ship-with-ai"
+echo "Want the full methodology guide? https://ship-with-ai.netlify.app"
