@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="400" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1200" height="300" fill="url(#bg)" rx="12"/>
+
+  <!-- Subtle grid pattern -->
+  <g opacity="0.04" stroke="#94a3b8" stroke-width="1">
+    <line x1="0" y1="50" x2="1200" y2="50"/>
+    <line x1="0" y1="100" x2="1200" y2="100"/>
+    <line x1="0" y1="150" x2="1200" y2="150"/>
+    <line x1="0" y1="200" x2="1200" y2="200"/>
+    <line x1="0" y1="250" x2="1200" y2="250"/>
+    <line x1="200" y1="0" x2="200" y2="300"/>
+    <line x1="400" y1="0" x2="400" y2="300"/>
+    <line x1="600" y1="0" x2="600" y2="300"/>
+    <line x1="800" y1="0" x2="800" y2="300"/>
+    <line x1="1000" y1="0" x2="1000" y2="300"/>
+  </g>
+
+  <!-- Left side: code snippet (before - faded) -->
+  <g transform="translate(60, 55)" opacity="0.35">
+    <rect width="320" height="190" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <circle cx="18" cy="16" r="5" fill="#ef4444" opacity="0.7"/>
+    <circle cx="34" cy="16" r="5" fill="#eab308" opacity="0.7"/>
+    <circle cx="50" cy="16" r="5" fill="#22c55e" opacity="0.7"/>
+    <text x="16" y="50" font-family="ui-monospace, monospace" font-size="11" fill="#ef4444">✗</text>
+    <text x="30" y="50" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">"use client"</text>
+    <text x="16" y="70" font-family="ui-monospace, monospace" font-size="11" fill="#ef4444">✗</text>
+    <text x="30" y="70" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">useEffect + fetch</text>
+    <text x="16" y="90" font-family="ui-monospace, monospace" font-size="11" fill="#ef4444">✗</text>
+    <text x="30" y="90" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">no types, 371 lines</text>
+    <text x="16" y="110" font-family="ui-monospace, monospace" font-size="11" fill="#ef4444">✗</text>
+    <text x="30" y="110" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">inline styles</text>
+    <text x="16" y="130" font-family="ui-monospace, monospace" font-size="11" fill="#ef4444">✗</text>
+    <text x="30" y="130" font-family="ui-monospace, monospace" font-size="11" fill="#94a3b8">no error handling</text>
+    <text x="80" y="170" font-family="system-ui, sans-serif" font-size="12" fill="#64748b" font-weight="600">WITHOUT RULES</text>
+  </g>
+
+  <!-- Center: title and tagline -->
+  <g transform="translate(600, 80)">
+    <text x="0" y="0" font-family="system-ui, -apple-system, sans-serif" font-size="48" fill="white" font-weight="800" text-anchor="middle" letter-spacing="-1">Ship with AI</text>
+    <text x="0" y="40" font-family="system-ui, -apple-system, sans-serif" font-size="16" fill="#94a3b8" text-anchor="middle">Production-grade coding rules for AI agents</text>
+
+    <!-- Stack badges -->
+    <g transform="translate(-150, 65)">
+      <rect width="90" height="26" rx="13" fill="#1e3a5f"/>
+      <text x="45" y="17" font-family="system-ui, sans-serif" font-size="11" fill="#60a5fa" text-anchor="middle" font-weight="600">Next.js 15</text>
+    </g>
+    <g transform="translate(-45, 65)">
+      <rect width="80" height="26" rx="13" fill="#1e3a3f"/>
+      <text x="40" y="17" font-family="system-ui, sans-serif" font-size="11" fill="#34d399" text-anchor="middle" font-weight="600">FastAPI</text>
+    </g>
+    <g transform="translate(50, 65)">
+      <rect width="110" height="26" rx="13" fill="#2d1f4e"/>
+      <text x="55" y="17" font-family="system-ui, sans-serif" font-size="11" fill="#a78bfa" text-anchor="middle" font-weight="600">React Native</text>
+    </g>
+
+    <!-- Stats line -->
+    <text x="0" y="120" font-family="system-ui, sans-serif" font-size="13" fill="#64748b" text-anchor="middle">3 stacks · 24 rules · Cursor · Claude Code · Codex</text>
+  </g>
+
+  <!-- Right side: code snippet (after - bright) -->
+  <g transform="translate(820, 55)">
+    <rect width="320" height="190" rx="8" fill="#0f2318" stroke="#166534" stroke-width="1"/>
+    <circle cx="18" cy="16" r="5" fill="#ef4444" opacity="0.7"/>
+    <circle cx="34" cy="16" r="5" fill="#eab308" opacity="0.7"/>
+    <circle cx="50" cy="16" r="5" fill="#22c55e" opacity="0.7"/>
+    <text x="16" y="50" font-family="ui-monospace, monospace" font-size="11" fill="#22c55e">✓</text>
+    <text x="30" y="50" font-family="ui-monospace, monospace" font-size="11" fill="#d1d5db">Server Components</text>
+    <text x="16" y="70" font-family="ui-monospace, monospace" font-size="11" fill="#22c55e">✓</text>
+    <text x="30" y="70" font-family="ui-monospace, monospace" font-size="11" fill="#d1d5db">await in RSC</text>
+    <text x="16" y="90" font-family="ui-monospace, monospace" font-size="11" fill="#22c55e">✓</text>
+    <text x="30" y="90" font-family="ui-monospace, monospace" font-size="11" fill="#d1d5db">full TypeScript, 8 files</text>
+    <text x="16" y="110" font-family="ui-monospace, monospace" font-size="11" fill="#22c55e">✓</text>
+    <text x="30" y="110" font-family="ui-monospace, monospace" font-size="11" fill="#d1d5db">shadcn/ui + Tailwind</text>
+    <text x="16" y="130" font-family="ui-monospace, monospace" font-size="11" fill="#22c55e">✓</text>
+    <text x="30" y="130" font-family="ui-monospace, monospace" font-size="11" fill="#d1d5db">error.tsx boundaries</text>
+    <text x="80" y="170" font-family="system-ui, sans-serif" font-size="12" fill="#4ade80" font-weight="600">WITH SHIP WITH AI</text>
+  </g>
+
+  <!-- Arrow between panels -->
+  <g transform="translate(415, 150)">
+    <path d="M0,0 L30,0" stroke="url(#accent)" stroke-width="2.5" stroke-dasharray="4 3"/>
+    <polygon points="30,-5 40,0 30,5" fill="#8b5cf6"/>
+  </g>
+</svg>

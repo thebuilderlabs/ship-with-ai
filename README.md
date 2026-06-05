@@ -1,8 +1,10 @@
 <div align="center">
 
-# Ship with AI
+<a href="https://github.com/thebuilderlabs/ship-with-ai">
+  <img src=".github/banner.svg" alt="Ship with AI — Production-grade coding rules for AI agents" width="100%" />
+</a>
 
-**Production-grade coding rules that make AI agents write code you'd actually ship.**
+<br/>
 
 ![GitHub stars](https://img.shields.io/github/stars/thebuilderlabs/ship-with-ai?style=flat-square)
 ![License](https://img.shields.io/github/license/thebuilderlabs/ship-with-ai?style=flat-square)

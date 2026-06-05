@@ -1,0 +1,21 @@
+# Internal / non-public files
+AUDIT.md
+DISTRIBUTION-RESEARCH.md
+LAUNCH-PLAN.md
+PRODUCT-SPEC.md
+landing-page/
+launch-content/
+guide/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Node (if any tooling added later)
+node_modules/
