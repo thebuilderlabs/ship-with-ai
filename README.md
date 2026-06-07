@@ -166,7 +166,7 @@ The guide teaches the **why** — and how to write your own rules for any stack,
 
 18,000+ words of practical, code-heavy methodology. Not theory — patterns you can apply today.
 
-**[→ Get the Guide ($49)](https://builderlabs.lemonsqueezy.com/checkout/buy/b40c2e62-8a00-40db-bd0f-dc8b6b4c8dd3)**
+**[→ Get the Guide ($49)](https://builderlabs.lemonsqueezy.com/checkout/buy/f58f8a33-1085-4c1c-bdb8-c84715d0066c)**
 
 ---
 
